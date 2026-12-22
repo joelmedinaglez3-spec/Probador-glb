@@ -124,3 +124,58 @@ export interface ClassifiedBone {
   isLower?: boolean;
 }
 
+export const MAX_AUTO_LEAN_DEG = 45;
+
+export interface AutoLeanForwardConfig {
+  active: boolean;
+  /** Grados máximos de inclinación (estrictamente limitado de 0 a 45) */
+  degrees: number;
+  /** Multiplicador de velocidad */
+  speed: number;
+}
+
+export interface AutoSeatedLeanConfig {
+  active: boolean;
+  /** Grados máximos de inclinación sentado (estrictamente limitado de 0 a 45) */
+  degrees: number;
+  /** Multiplicador de velocidad */
+  speed: number;
+}
+
+export interface AutoWalkConfig {
+  active: boolean;
+  /** Velocidad del ciclo de caminata */
+  speed: number;
+  /** Amplitud del paso (muslos, piernas, pies y brazos) */
+  stride: number;
+}
+
+export interface AutoHipSwayConfig {
+  active: boolean;
+  /** Amplitud lateral izquierda/derecha (nunca adelante/atrás) */
+  amplitude: number;
+  /** Velocidad del balanceo */
+  speed: number;
+}
+
+export interface AutoAnimationState {
+  leanForward: AutoLeanForwardConfig;
+  seatedLean: AutoSeatedLeanConfig;
+  walk: AutoWalkConfig;
+  hipSway: AutoHipSwayConfig;
+}
+
+export interface AutoRigBoneCounts {
+  hips: boolean;
+  spine: number;
+  chest: number;
+  neck: boolean;
+  head: boolean;
+  arms: number;
+  forearms: number;
+  thighs: number;
+  shins: number;
+  feet: number;
+}
+
+

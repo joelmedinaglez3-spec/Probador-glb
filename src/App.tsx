@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  Activity,
   AlertCircle,
   Bone,
   Clock,
@@ -16,18 +17,22 @@ import {
 import { Viewport3D, type Viewport3DHandle } from './components/Viewport3D';
 import { BonesPanel } from './components/BonesPanel';
 import { AnimationsPanel } from './components/AnimationsPanel';
+import { AutoAnimationPanel } from './components/AutoAnimationPanel';
 import { TimelineDock } from './components/TimelineDock';
 import type {
   AnimationPlaybackState,
+  AutoAnimationState,
+  AutoRigBoneCounts,
   BoneEulerDeg,
   ExportedMotionJSON,
   KeyframeData,
   LoadedModelSummary,
 } from './types/rig';
 import { downloadMotionJSON } from './lib/threeUtils';
+import { DEFAULT_AUTO_ANIMATION_STATE } from './lib/autoAnimation';
 
-type DesktopTab = 'bones' | 'animations';
-type MobileTab = 'bones' | 'animations' | 'timeline';
+type DesktopTab = 'bones' | 'animations' | 'auto';
+type MobileTab = 'bones' | 'animations' | 'auto' | 'timeline';
 
 function sampleKeyframesAtTime(
   keyframes: KeyframeData[],
@@ -127,6 +132,46 @@ export default function App() {
   const [keyframes, setKeyframes] = useState<KeyframeData[]>([]);
   const [isTimelinePlaying, setIsTimelinePlaying] = useState(false);
 
+  // Estado de la sección Animación automática
+  const [autoAnimState, setAutoAnimState] = useState<AutoAnimationState>(
+    DEFAULT_AUTO_ANIMATION_STATE
+  );
+  const [autoRigCounts, setAutoRigCounts] = useState<AutoRigBoneCounts | null>(
+    null
+  );
+
+  const stopAllAutoAnimations = useCallback(() => {
+    setAutoAnimState((prev) => {
+      if (
+        !prev.leanForward.active &&
+        !prev.seatedLean.active &&
+        !prev.walk.active &&
+        !prev.hipSway.active
+      ) {
+        return prev;
+      }
+      return {
+        leanForward: { ...prev.leanForward, active: false },
+        seatedLean: { ...prev.seatedLean, active: false },
+        walk: { ...prev.walk, active: false },
+        hipSway: { ...prev.hipSway, active: false },
+      };
+    });
+  }, []);
+
+  const handleAutoAnimChange = useCallback((next: AutoAnimationState) => {
+    const anyActive =
+      next.leanForward.active ||
+      next.seatedLean.active ||
+      next.walk.active ||
+      next.hipSway.active;
+    if (anyActive) {
+      setIsTimelinePlaying(false);
+      viewportRef.current?.pauseAnimation();
+    }
+    setAutoAnimState(next);
+  }, []);
+
   const keyframesRef = useRef(keyframes);
   keyframesRef.current = keyframes;
 
@@ -220,6 +265,7 @@ export default function App() {
     setModel(summary);
     setNotice(null);
     setIsTimelinePlaying(false);
+    stopAllAutoAnimations();
     setKeyframes([]);
     setTimelineTime(0);
     setHasUnsavedRigEdits(false);
@@ -241,7 +287,7 @@ export default function App() {
         );
       }
     }
-  }, [showInfo]);
+  }, [showInfo, stopAllAutoAnimations]);
 
   const handleModelError = useCallback((message: string) => {
     setNotice({ type: 'error', text: message });
@@ -267,26 +313,30 @@ export default function App() {
 
   const handleBoneRotationChange = useCallback((boneId: string, next: BoneEulerDeg) => {
     setIsTimelinePlaying(false);
+    stopAllAutoAnimations();
     setSelectedRotation(next);
     viewportRef.current?.setBoneRotation(boneId, next);
-  }, []);
+  }, [stopAllAutoAnimations]);
 
   const handleResetBone = useCallback((boneId: string) => {
     setIsTimelinePlaying(false);
+    stopAllAutoAnimations();
     viewportRef.current?.resetBone(boneId);
     setSelectedRotation({ x: 0, y: 0, z: 0 });
-  }, []);
+  }, [stopAllAutoAnimations]);
 
   const handleResetAllBones = useCallback(() => {
     setIsTimelinePlaying(false);
+    stopAllAutoAnimations();
     viewportRef.current?.resetAllBones();
     setSelectedRotation({ x: 0, y: 0, z: 0 });
-  }, []);
+  }, [stopAllAutoAnimations]);
 
   const handleFitSkeleton = useCallback(() => {
     const vp = viewportRef.current;
     if (!vp) return;
     setIsTimelinePlaying(false);
+    stopAllAutoAnimations();
     const report = vp.fitSkeleton();
     if (!report) {
       setNotice({ type: 'error', text: 'Este modelo no tiene huesos para ajustar.' });
@@ -302,7 +352,7 @@ export default function App() {
     showInfo(
       `Esqueleto ajustado (${report.dimensions.width.toFixed(2)}×${report.dimensions.height.toFixed(2)}×${report.dimensions.depth.toFixed(2)} · frente ${report.frontAxisLabel})`
     );
-  }, [showInfo]);
+  }, [showInfo, stopAllAutoAnimations]);
 
   const handleSaveAdjustment = useCallback(() => {
     const vp = viewportRef.current;
@@ -348,8 +398,9 @@ export default function App() {
 
   const handleAnimPlay = useCallback((index: number) => {
     setIsTimelinePlaying(false);
+    stopAllAutoAnimations();
     viewportRef.current?.playAnimation(index);
-  }, []);
+  }, [stopAllAutoAnimations]);
 
   const handleAnimPause = useCallback(() => {
     viewportRef.current?.pauseAnimation();
@@ -380,12 +431,13 @@ export default function App() {
     (nextTime: number) => {
       const clamped = Math.max(0, Math.min(motionDurationRef.current, nextTime));
       setIsTimelinePlaying(false);
+      stopAllAutoAnimations();
       viewportRef.current?.pauseAnimation();
       setTimelineTime(clamped);
       timelineTimeRef.current = clamped;
       applyPoseAtTime(clamped);
     },
-    [applyPoseAtTime]
+    [applyPoseAtTime, stopAllAutoAnimations]
   );
 
   const handleRecordKeyframe = useCallback(() => {
@@ -428,11 +480,12 @@ export default function App() {
     setIsTimelinePlaying((prev) => {
       const next = !prev;
       if (next) {
+        stopAllAutoAnimations();
         viewportRef.current?.stopAnimation();
       }
       return next;
     });
-  }, []);
+  }, [stopAllAutoAnimations]);
 
   const handleStopTimeline = useCallback(() => {
     setIsTimelinePlaying(false);
@@ -602,6 +655,7 @@ export default function App() {
               showSkeleton={showSkeleton}
               selectedBoneId={selectedBoneId}
               isTimelinePlaying={isTimelinePlaying}
+              autoAnimState={autoAnimState}
               onModelLoaded={handleModelLoaded}
               onModelError={handleModelError}
               onLoadingChange={setLoading}
@@ -609,6 +663,7 @@ export default function App() {
               onFileDropped={handleFileDropped}
               onBoneSelectFromViewport={handleSelectBone}
               onManualBonePositionChanged={setHasUnsavedRigEdits}
+              onAutoRigCountsChange={setAutoRigCounts}
             />
 
             {/* Aviso compacto (error o confirmación) sin desenfoque sobre WebGL */}
@@ -682,41 +737,53 @@ export default function App() {
         {/* Panel inspector lateral en escritorio */}
         {inspectorOpen && (
           <aside className="hidden lg:flex w-[340px] shrink-0 flex-col bg-[#131922] border-l border-white/[0.08] min-h-0">
-            <div className="shrink-0 grid grid-cols-2 gap-1 p-2 border-b border-white/[0.08]">
+            <div className="shrink-0 grid grid-cols-3 gap-1 p-2 border-b border-white/[0.08]">
               <button
                 type="button"
                 onClick={() => setDesktopTab('bones')}
-                className={`flex items-center justify-center gap-1.5 py-2 rounded-md text-xs font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                className={`flex items-center justify-center gap-1 py-2 px-1 rounded-md text-[11px] font-medium transition-colors cursor-pointer whitespace-nowrap ${
                   desktopTab === 'bones'
                     ? 'bg-[#1f2937] text-[#fef3c7]'
                     : 'text-[#8b949e] hover:text-[#e6edf3] hover:bg-white/[0.04]'
                 }`}
               >
-                <Bone className="w-3.5 h-3.5" />
-                Huesos
-                <span className="font-mono-tabular text-[11px] opacity-75">
+                <Bone className="w-3.5 h-3.5 shrink-0" />
+                <span>Huesos</span>
+                <span className="font-mono-tabular text-[10px] opacity-75">
                   {model.bones.length}
                 </span>
               </button>
               <button
                 type="button"
                 onClick={() => setDesktopTab('animations')}
-                className={`flex items-center justify-center gap-1.5 py-2 rounded-md text-xs font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                className={`flex items-center justify-center gap-1 py-2 px-1 rounded-md text-[11px] font-medium transition-colors cursor-pointer whitespace-nowrap ${
                   desktopTab === 'animations'
                     ? 'bg-[#1f2937] text-[#fef3c7]'
                     : 'text-[#8b949e] hover:text-[#e6edf3] hover:bg-white/[0.04]'
                 }`}
               >
-                <PlayCircle className="w-3.5 h-3.5" />
-                Animaciones
-                <span className="font-mono-tabular text-[11px] opacity-75">
+                <PlayCircle className="w-3.5 h-3.5 shrink-0" />
+                <span>Clips</span>
+                <span className="font-mono-tabular text-[10px] opacity-75">
                   {model.animations.length}
                 </span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setDesktopTab('auto')}
+                className={`flex items-center justify-center gap-1 py-2 px-1 rounded-md text-[11px] font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                  desktopTab === 'auto'
+                    ? 'bg-[#1f2937] text-[#fef3c7]'
+                    : 'text-[#8b949e] hover:text-[#e6edf3] hover:bg-white/[0.04]'
+                }`}
+              >
+                <Activity className="w-3.5 h-3.5 shrink-0" />
+                <span>Automática</span>
               </button>
             </div>
 
             <div className="flex-1 min-h-0 overflow-hidden">
-              {desktopTab === 'bones' ? (
+              {desktopTab === 'bones' && (
                 <BonesPanel
                   bones={model.bones}
                   selectedBoneId={selectedBoneId}
@@ -734,7 +801,8 @@ export default function App() {
                   onDiscardAdjustment={handleDiscardAdjustment}
                   onExportGLB={handleExportGLB}
                 />
-              ) : (
+              )}
+              {desktopTab === 'animations' && (
                 <AnimationsPanel
                   animations={model.animations}
                   playbackState={animState}
@@ -745,48 +813,69 @@ export default function App() {
                   onSpeedChange={handleAnimSpeed}
                 />
               )}
+              {desktopTab === 'auto' && (
+                <AutoAnimationPanel
+                  state={autoAnimState}
+                  boneCounts={autoRigCounts}
+                  hasBones={hasBones}
+                  onChange={handleAutoAnimChange}
+                  onStopAll={stopAllAutoAnimations}
+                />
+              )}
             </div>
           </aside>
         )}
 
         {/* Panel inferior con pestañas táctiles para celular y tablet */}
         <section className="flex lg:hidden flex-col h-[48dvh] min-h-[280px] max-h-[54dvh] shrink-0 bg-[#131922] border-t border-white/[0.08]">
-          <div className="shrink-0 grid grid-cols-3 gap-1 p-1.5 border-b border-white/[0.08]">
+          <div className="shrink-0 grid grid-cols-4 gap-1 p-1.5 border-b border-white/[0.08]">
             <button
               type="button"
               onClick={() => setMobileTab('bones')}
-              className={`flex items-center justify-center gap-1.5 py-2 rounded-md text-xs font-medium transition-colors cursor-pointer whitespace-nowrap ${
+              className={`flex items-center justify-center gap-1 py-2 px-1 rounded-md text-[11px] font-medium transition-colors cursor-pointer whitespace-nowrap ${
                 mobileTab === 'bones'
                   ? 'bg-[#1f2937] text-[#fef3c7]'
                   : 'text-[#8b949e]'
               }`}
             >
-              <Bone className="w-3.5 h-3.5" />
-              Huesos
+              <Bone className="w-3.5 h-3.5 shrink-0" />
+              <span>Huesos</span>
             </button>
             <button
               type="button"
               onClick={() => setMobileTab('animations')}
-              className={`flex items-center justify-center gap-1.5 py-2 rounded-md text-xs font-medium transition-colors cursor-pointer whitespace-nowrap ${
+              className={`flex items-center justify-center gap-1 py-2 px-1 rounded-md text-[11px] font-medium transition-colors cursor-pointer whitespace-nowrap ${
                 mobileTab === 'animations'
                   ? 'bg-[#1f2937] text-[#fef3c7]'
                   : 'text-[#8b949e]'
               }`}
             >
-              <PlayCircle className="w-3.5 h-3.5" />
-              Animaciones
+              <PlayCircle className="w-3.5 h-3.5 shrink-0" />
+              <span>Clips</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setMobileTab('auto')}
+              className={`flex items-center justify-center gap-1 py-2 px-1 rounded-md text-[11px] font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                mobileTab === 'auto'
+                  ? 'bg-[#1f2937] text-[#fef3c7]'
+                  : 'text-[#8b949e]'
+              }`}
+            >
+              <Activity className="w-3.5 h-3.5 shrink-0" />
+              <span>Auto</span>
             </button>
             <button
               type="button"
               onClick={() => setMobileTab('timeline')}
-              className={`flex items-center justify-center gap-1.5 py-2 rounded-md text-xs font-medium transition-colors cursor-pointer whitespace-nowrap ${
+              className={`flex items-center justify-center gap-1 py-2 px-1 rounded-md text-[11px] font-medium transition-colors cursor-pointer whitespace-nowrap ${
                 mobileTab === 'timeline'
                   ? 'bg-[#1f2937] text-[#fef3c7]'
                   : 'text-[#8b949e]'
               }`}
             >
-              <Clock className="w-3.5 h-3.5" />
-              Tiempo
+              <Clock className="w-3.5 h-3.5 shrink-0" />
+              <span>Tiempo</span>
             </button>
           </div>
 
@@ -819,6 +908,15 @@ export default function App() {
                 onStop={handleAnimStop}
                 onSeek={handleAnimSeek}
                 onSpeedChange={handleAnimSpeed}
+              />
+            )}
+            {mobileTab === 'auto' && (
+              <AutoAnimationPanel
+                state={autoAnimState}
+                boneCounts={autoRigCounts}
+                hasBones={hasBones}
+                onChange={handleAutoAnimChange}
+                onStopAll={stopAllAutoAnimations}
               />
             )}
             {mobileTab === 'timeline' && (

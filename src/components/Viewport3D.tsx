@@ -12,6 +12,8 @@ import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 import type {
   AnimationInfo,
   AnimationPlaybackState,
+  AutoAnimationState,
+  AutoRigBoneCounts,
   BoneEulerDeg,
   BonePoseRecord,
   LoadedModelSummary,
@@ -32,6 +34,14 @@ import {
   moveBoneToWorldPositionPreserveMeshes,
   recalculateModelSkinWeights,
 } from '../lib/skeletonFit';
+import {
+  applyAutoAnimFrame,
+  createAutoAnimRuntime,
+  resolveAutoRigBones,
+  stepAutoAnimation,
+  type AutoAnimRuntime,
+  type AutoRigMap,
+} from '../lib/autoAnimation';
 import { createSampleRiggedModel } from '../lib/sampleModel';
 
 export interface Viewport3DHandle {
@@ -64,6 +74,7 @@ interface Viewport3DProps {
   showSkeleton: boolean;
   selectedBoneId: string | null;
   isTimelinePlaying: boolean;
+  autoAnimState: AutoAnimationState;
   onModelLoaded: (summary: LoadedModelSummary) => void;
   onModelError: (message: string) => void;
   onLoadingChange: (loading: boolean) => void;
@@ -72,6 +83,7 @@ interface Viewport3DProps {
   onManualBoneEdit?: () => void;
   onBoneSelectFromViewport?: (boneId: string) => void;
   onManualBonePositionChanged?: (dirty: boolean) => void;
+  onAutoRigCountsChange?: (counts: AutoRigBoneCounts | null) => void;
 }
 
 // Helpers reutilizables para evitar recolección de basura por cuadro
@@ -106,6 +118,7 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
       showSkeleton,
       selectedBoneId,
       isTimelinePlaying,
+      autoAnimState,
       onModelLoaded,
       onModelError,
       onLoadingChange,
@@ -113,6 +126,7 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
       onFileDropped,
       onBoneSelectFromViewport,
       onManualBonePositionChanged,
+      onAutoRigCountsChange,
     },
     ref
   ) => {
@@ -129,6 +143,7 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
       onAnimationStateChange,
       onBoneSelectFromViewport,
       onManualBonePositionChanged,
+      onAutoRigCountsChange,
     });
     callbacksRef.current = {
       onModelLoaded,
@@ -137,6 +152,7 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
       onAnimationStateChange,
       onBoneSelectFromViewport,
       onManualBonePositionChanged,
+      onAutoRigCountsChange,
     };
 
     const showSkeletonRef = useRef(showSkeleton);
@@ -147,6 +163,9 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
 
     const isTimelinePlayingRef = useRef(isTimelinePlaying);
     isTimelinePlayingRef.current = isTimelinePlaying;
+
+    const autoAnimStateRef = useRef<AutoAnimationState>(autoAnimState);
+    autoAnimStateRef.current = autoAnimState;
 
     const engineRef = useRef<{
       scene: THREE.Scene;
@@ -175,10 +194,14 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
       shadowPlane: THREE.Mesh;
       lastFitReport: SkeletonFitReport | null;
       hasUnsavedBoneMove: boolean;
+      autoRig: AutoRigMap | null;
+      autoRuntime: AutoAnimRuntime;
+      autoWasActive: boolean;
       requestRender: () => void;
       updateBoneMarker: () => void;
       rebuildSkeletonOverlay: () => void;
       syncJointHandles: () => void;
+      refreshAutoRig: (heightHint?: number) => void;
       emitAnimState: (force?: boolean) => void;
       lastAnimEmit: number;
     } | null>(null);
@@ -282,6 +305,11 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
 
       // Reconstruir SkeletonHelper y puntos interactivos de huesos
       eng.rebuildSkeletonOverlay();
+
+      // Resolver mapa de huesos para Animación automática
+      eng.autoRuntime = createAutoAnimRuntime();
+      eng.autoWasActive = false;
+      eng.refreshAutoRig(finalSize.y);
 
       // Preparar AnimationMixer y AnimationActions
       if (clips.length > 0) {
@@ -409,6 +437,25 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
       if (!eng) return;
       eng.requestRender();
     }, [isTimelinePlaying]);
+
+    // Despertar el bucle cuando cambia cualquier botón o slider de Animación automática
+    useEffect(() => {
+      const eng = engineRef.current;
+      if (!eng) return;
+      const anyActive =
+        autoAnimState.leanForward.active ||
+        autoAnimState.seatedLean.active ||
+        autoAnimState.walk.active ||
+        autoAnimState.hipSway.active;
+      if (anyActive && eng.animStatus === 'playing') {
+        eng.animStatus = 'paused';
+        if (eng.activeClipIndex !== null && eng.actions[eng.activeClipIndex]) {
+          eng.actions[eng.activeClipIndex].paused = true;
+        }
+        eng.emitAnimState(true);
+      }
+      eng.requestRender();
+    }, [autoAnimState]);
 
     // Exponer API imperativa al componente padre
     useImperativeHandle(ref, () => ({
@@ -696,6 +743,9 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
         eng.camTransitionActive = true;
 
         eng.rebuildSkeletonOverlay();
+        eng.autoRuntime = createAutoAnimRuntime();
+        eng.autoWasActive = false;
+        eng.refreshAutoRig(geom.size.y);
         eng.updateBoneMarker();
         eng.syncJointHandles();
         eng.emitAnimState(true);
@@ -729,7 +779,7 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
         const report: SkeletonFitReport = {
           dimensions: geom.dimensions,
           rotatedDegrees: eng.lastFitReport?.rotatedDegrees ?? 0,
-          frontAxisLabel: eng.lastFitReport?.frontAxisLabel ?? '+Z (frente)',
+          frontAxisLabel: eng.lastFitReport?.frontAxisLabel ?? '+Z',
           adjustedBones: eng.rig.bones.length,
           reweightedMeshes: reweighted,
           convertedMeshes: eng.lastFitReport?.convertedMeshes ?? 0,
@@ -739,6 +789,7 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
         callbacksRef.current.onManualBonePositionChanged?.(false);
 
         eng.rebuildSkeletonOverlay();
+        eng.refreshAutoRig(geom.size.y);
         eng.updateBoneMarker();
         eng.syncJointHandles();
         eng.requestRender();
@@ -1111,6 +1162,23 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
         syncJointHandles();
       };
 
+      const refreshAutoRig = (heightHint = 2.0) => {
+        const eng = engineRef.current;
+        if (!eng || !eng.rig || eng.rig.bones.length === 0) {
+          if (eng) eng.autoRig = null;
+          callbacksRef.current.onAutoRigCountsChange?.(null);
+          return;
+        }
+        eng.autoRig = resolveAutoRigBones(
+          eng.rig.bones,
+          eng.rig.boneToId,
+          eng.rig.restPositions,
+          eng.rig.restQuaternions,
+          heightHint
+        );
+        callbacksRef.current.onAutoRigCountsChange?.(eng.autoRig.counts);
+      };
+
       const emitAnimState = (force = false) => {
         const eng = engineRef.current;
         if (!eng) return;
@@ -1140,12 +1208,41 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
         let needsMore = false;
 
         if (eng) {
-          // Avanzar AnimationMixer cuando está reproduciendo
+          // Avanzar AnimationMixer cuando está reproduciendo clip GLB
           if (eng.mixer && eng.animStatus === 'playing') {
             eng.mixer.update(delta);
             eng.modelRoot?.updateMatrixWorld(true);
             emitAnimState(false);
             needsMore = true;
+          }
+
+          // Avanzar Animación automática combinable en tiempo real
+          const autoCfg = autoAnimStateRef.current;
+          const anyAutoRequested =
+            autoCfg.leanForward.active ||
+            autoCfg.seatedLean.active ||
+            autoCfg.walk.active ||
+            autoCfg.hipSway.active;
+          const anyAutoRunning =
+            anyAutoRequested ||
+            eng.autoRuntime.leanWeight > 0 ||
+            eng.autoRuntime.seatedWeight > 0 ||
+            eng.autoRuntime.walkWeight > 0 ||
+            eng.autoRuntime.hipWeight > 0;
+
+          if (eng.autoRig && anyAutoRunning && !isTimelinePlayingRef.current && eng.animStatus !== 'playing') {
+            const frame = stepAutoAnimation(eng.autoRig, autoCfg, eng.autoRuntime, delta);
+            applyAutoAnimFrame(eng.autoRig, frame);
+            eng.modelRoot?.updateMatrixWorld(true);
+            eng.autoWasActive = frame.isAnimating;
+            if (frame.isAnimating || anyAutoRequested) {
+              needsMore = true;
+            }
+          } else if (eng.autoRig && eng.autoWasActive && !anyAutoRunning) {
+            eng.autoWasActive = false;
+            const zeroFrame = stepAutoAnimation(eng.autoRig, autoCfg, eng.autoRuntime, delta);
+            applyAutoAnimFrame(eng.autoRig, zeroFrame);
+            eng.modelRoot?.updateMatrixWorld(true);
           }
 
           // Interpolación suave de reseteo de cámara
@@ -1425,10 +1522,14 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
         shadowPlane,
         lastFitReport: null,
         hasUnsavedBoneMove: false,
+        autoRig: null,
+        autoRuntime: createAutoAnimRuntime(),
+        autoWasActive: false,
         requestRender,
         updateBoneMarker,
         rebuildSkeletonOverlay,
         syncJointHandles,
+        refreshAutoRig,
         emitAnimState,
         lastAnimEmit: 0,
       };

@@ -206,14 +206,17 @@ export function classifyBoneRole(rawName: string): ClassifiedBone {
     return { name: rawName, role: 'upperArm', side, subIndex };
   }
 
-  // 5) Extremidades inferiores
+  // 5) Extremidades inferiores (pierna/shin antes que pie/foot para no confundir "pie" dentro de "pierna")
   if (/(thigh|muslo|upleg|upperleg|femur)/.test(compact)) {
     return { name: rawName, role: 'thigh', side, subIndex };
   }
-  if (/(foot|pie|ankle|tobillo|heel|talon)/.test(compact)) {
+  if (/(shin|calf|pantorrilla|lowerleg|knee|rodilla|tibia|pierna)/.test(compact)) {
+    return { name: rawName, role: 'shin', side, subIndex };
+  }
+  if (/(foot|ankle|tobillo|heel|talon)/.test(compact) || /(^|[^a-z])pie([^a-z]|$|\d|izq|der|l|r)/.test(norm) || (/pie(izq|der|l|r)?\d*$/.test(compact) && !compact.includes('pierna'))) {
     return { name: rawName, role: 'foot', side, subIndex };
   }
-  if (/(shin|calf|pantorrilla|lowerleg|knee|rodilla|tibia|pierna|leg)/.test(compact)) {
+  if (/(leg)/.test(compact)) {
     return { name: rawName, role: 'shin', side, subIndex };
   }
 
