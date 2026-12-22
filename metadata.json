@@ -1,0 +1,8 @@
+{
+  "name": "Remix Probador GLB",
+  "description": "Visor 3D local en el navegador para cargar archivos .glb, inspeccionar huesos y animaciones, rotar articulaciones en tiempo real, crear movimientos con keyframes y exportar a JSON.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
