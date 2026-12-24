@@ -112,7 +112,8 @@ function ensureBoneInsideNearSurface(
   target: THREE.Vector3,
   samples: Float32Array,
   box: THREE.Box3,
-  maxAllowedDist: number
+  maxAllowedDist: number,
+  isFootBone = false
 ): THREE.Vector3 {
   if (samples.length >= 3) {
     let bestD = Infinity;
@@ -136,11 +137,12 @@ function ensureBoneInsideNearSurface(
     }
   }
   const size = box.getSize(new THREE.Vector3());
-  const mx = size.x * 0.02;
-  const my = size.y * 0.02;
-  const mz = size.z * 0.02;
+  const mx = size.x * 0.014;
+  const myBottom = size.y * (isFootBone ? 0.005 : 0.016);
+  const myTop = size.y * 0.016;
+  const mz = size.z * 0.014;
   target.x = THREE.MathUtils.clamp(target.x, box.min.x + mx, box.max.x - mx);
-  target.y = THREE.MathUtils.clamp(target.y, box.min.y + my, box.max.y - my);
+  target.y = THREE.MathUtils.clamp(target.y, box.min.y + myBottom, box.max.y - myTop);
   target.z = THREE.MathUtils.clamp(target.z, box.min.z + mz, box.max.z - mz);
   return target;
 }
@@ -228,7 +230,8 @@ export function generateAutomaticSkeleton(root: THREE.Object3D): AutoRigGenerati
   for (const spec of AUTO_HUMANOID_SPEC) {
     const pos = targetWorldPos.get(spec.name);
     if (!pos) continue;
-    ensureBoneInsideNearSurface(pos, geom.samples, geom.box, maxSurfaceGap);
+    const isFoot = spec.name === 'PieIzq' || spec.name === 'PieDer';
+    ensureBoneInsideNearSurface(pos, geom.samples, geom.box, maxSurfaceGap, isFoot);
   }
 
   // Paso 4: crear jerarquía real THREE.Bone respetando matrices mundiales

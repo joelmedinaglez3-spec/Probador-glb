@@ -302,3 +302,249 @@ test('computeDistanceSkinWeights isolates left/right sides and normalizes weight
     }
   }
 });
+
+/**
+ * Helper: builds a humanoid with custom arm/leg poses baked directly into mesh vertices.
+ */
+function buildPosedHumanoid(opts: {
+  leftArmMode: 'raised' | 'waist' | 'down';
+  rightArmMode: 'raised' | 'waist' | 'down';
+  leftFootLiftY?: number;
+}): {
+  root: THREE.Group;
+  bones: THREE.Bone[];
+  boneToId: Map<THREE.Bone, string>;
+} {
+  const root = new THREE.Group();
+  const addBox = (
+    name: string,
+    w: number,
+    h: number,
+    d: number,
+    x: number,
+    y: number,
+    z: number,
+    rz = 0
+  ) => {
+    const geo = new THREE.BoxGeometry(w, h, d, 3, 4, 2);
+    const mat = new THREE.MeshStandardMaterial({ color: 0x888888 });
+    const mesh = new THREE.Mesh(geo, mat);
+    mesh.name = name;
+    mesh.position.set(x, y, z);
+    mesh.rotation.z = rz;
+    root.add(mesh);
+  };
+
+  const addSegment = (
+    name: string,
+    a: THREE.Vector3,
+    b: THREE.Vector3,
+    thickness: number
+  ) => {
+    const dir = b.clone().sub(a);
+    const len = Math.max(dir.length(), 0.05);
+    const geo = new THREE.BoxGeometry(thickness, len, thickness, 2, 5, 2);
+    const mat = new THREE.MeshStandardMaterial({ color: 0x999999 });
+    const mesh = new THREE.Mesh(geo, mat);
+    mesh.name = name;
+    mesh.position.copy(a.clone().add(b).multiplyScalar(0.5));
+    const q = new THREE.Quaternion().setFromUnitVectors(
+      new THREE.Vector3(0, 1, 0),
+      dir.clone().normalize()
+    );
+    mesh.quaternion.copy(q);
+    root.add(mesh);
+  };
+
+  const liftL = opts.leftFootLiftY ?? 0;
+
+  // Torso (y: 0.90 -> 1.40, width: 0.36)
+  addBox('Torso', 0.36, 0.5, 0.2, 0, 1.15, 0);
+  // Neck (y: 1.40 -> 1.50)
+  addBox('Neck', 0.11, 0.1, 0.11, 0, 1.45, 0);
+  // Head (y: 1.50 -> 1.78)
+  addBox('Head', 0.21, 0.28, 0.22, 0, 1.64, 0);
+  addBox('EyesVisor', 0.14, 0.04, 0.05, 0, 1.66, 0.11);
+
+  // Legs & feet
+  addBox('LeftLeg', 0.14, 0.84 - liftL, 0.14, 0.11, (0.9 + 0.06 + liftL) * 0.5, 0);
+  addBox('RightLeg', 0.14, 0.84, 0.14, -0.11, 0.48, 0);
+  addBox('LeftFoot', 0.13, 0.06, 0.26, 0.11, 0.03 + liftL, 0.08);
+  addBox('RightFoot', 0.13, 0.06, 0.26, -0.11, 0.03, 0.08);
+
+  // Build arms according to pose
+  const buildArm = (side: 'left' | 'right', mode: 'raised' | 'waist' | 'down') => {
+    const dir = side === 'left' ? 1 : -1;
+    const prefix = side === 'left' ? 'Left' : 'Right';
+    if (mode === 'raised') {
+      const sh = new THREE.Vector3(dir * 0.2, 1.35, 0);
+      const el = new THREE.Vector3(dir * 0.32, 1.6, 0);
+      const ha = new THREE.Vector3(dir * 0.34, 1.9, 0.02);
+      addSegment(`${prefix}UpperArm`, sh, el, 0.085);
+      addSegment(`${prefix}Forearm`, el, ha, 0.075);
+      addBox(`${prefix}Hand`, 0.08, 0.1, 0.08, ha.x, ha.y + 0.04, ha.z);
+    } else if (mode === 'waist') {
+      // Elbow far laterally out, hand folded BACK inward onto waist
+      const sh = new THREE.Vector3(dir * 0.2, 1.34, 0);
+      const el = new THREE.Vector3(dir * 0.52, 1.15, -0.02);
+      const ha = new THREE.Vector3(dir * 0.23, 0.98, 0.03);
+      addSegment(`${prefix}UpperArm`, sh, el, 0.085);
+      addSegment(`${prefix}Forearm`, el, ha, 0.075);
+      addBox(`${prefix}Hand`, 0.08, 0.08, 0.09, ha.x, ha.y, ha.z);
+    } else {
+      const sh = new THREE.Vector3(dir * 0.22, 1.34, 0);
+      const el = new THREE.Vector3(dir * 0.26, 1.07, 0);
+      const ha = new THREE.Vector3(dir * 0.27, 0.8, 0.02);
+      addSegment(`${prefix}UpperArm`, sh, el, 0.085);
+      addSegment(`${prefix}Forearm`, el, ha, 0.075);
+      addBox(`${prefix}Hand`, 0.08, 0.09, 0.08, ha.x, ha.y - 0.03, ha.z);
+    }
+  };
+  buildArm('left', opts.leftArmMode);
+  buildArm('right', opts.rightArmMode);
+
+  // Add standard skeleton (placed intentionally off to test pure pose fitting)
+  const makeBone = (name: string, x: number, y: number, z: number, parent?: THREE.Bone) => {
+    const b = new THREE.Bone();
+    b.name = name;
+    b.position.set(x, y, z);
+    if (parent) parent.add(b);
+    return b;
+  };
+  const hips = makeBone('Cadera', 0, 0.9, 0);
+  const spine = makeBone('Columna', 0, 0.2, 0, hips);
+  const chest = makeBone('Pecho', 0, 0.22, 0, spine);
+  const neck = makeBone('Cuello', 0, 0.12, 0, chest);
+  const head = makeBone('Cabeza', 0, 0.15, 0, neck);
+  const shoulderL = makeBone('HombroIzq', 0.14, 0.05, 0, chest);
+  const armL = makeBone('BrazoIzq', 0.1, 0, 0, shoulderL);
+  const foreL = makeBone('AntebrazoIzq', 0, -0.25, 0, armL);
+  const handL = makeBone('ManoIzq', 0, -0.25, 0, foreL);
+  const shoulderR = makeBone('HombroDer', -0.14, 0.05, 0, chest);
+  const armR = makeBone('BrazoDer', -0.1, 0, 0, shoulderR);
+  const foreR = makeBone('AntebrazoDer', 0, -0.25, 0, armR);
+  const handR = makeBone('ManoDer', 0, -0.25, 0, foreR);
+  const thighL = makeBone('MusloIzq', 0.11, -0.05, 0, hips);
+  const shinL = makeBone('PiernaIzq', 0, -0.42, 0, thighL);
+  const footL = makeBone('PieIzq', 0, -0.42, 0, shinL);
+  const thighR = makeBone('MusloDer', -0.11, -0.05, 0, hips);
+  const shinR = makeBone('PiernaDer', 0, -0.42, 0, thighR);
+  const footR = makeBone('PieDer', 0, -0.42, 0, shinR);
+
+  root.add(hips);
+  root.updateMatrixWorld(true);
+  const bones = [
+    hips, spine, chest, neck, head,
+    shoulderL, armL, foreL, handL,
+    shoulderR, armR, foreR, handR,
+    thighL, shinL, footL,
+    thighR, shinR, footR,
+  ];
+  const boneToId = new Map<THREE.Bone, string>();
+  bones.forEach((b, i) => boneToId.set(b, `pose_${i}_${b.name}`));
+  return { root, bones, boneToId };
+}
+
+test('computeAdjustedBoneWorldPositions follows a raised arm above the head and keeps torso centered', () => {
+  const { root, bones, boneToId } = buildPosedHumanoid({
+    leftArmMode: 'raised',
+    rightArmMode: 'down',
+  });
+  const geom = collectModelGeometryData(root);
+  const zones: BoneZoneData[] = bones.map((b) => {
+    const wp = new THREE.Vector3();
+    b.getWorldPosition(wp);
+    return {
+      id: boneToId.get(b)!,
+      name: b.name,
+      parentId: null,
+      worldPos: wp,
+      classified: classifyBoneRole(b.name),
+    };
+  });
+
+  const adjusted = computeAdjustedBoneWorldPositions(geom, zones);
+  const chestPos = adjusted.get(boneToId.get(bones.find((b) => b.name === 'Pecho')!)!)!;
+  const handLPos = adjusted.get(boneToId.get(bones.find((b) => b.name === 'ManoIzq')!)!)!;
+  const foreLPos = adjusted.get(boneToId.get(bones.find((b) => b.name === 'AntebrazoIzq')!)!)!;
+  const handRPos = adjusted.get(boneToId.get(bones.find((b) => b.name === 'ManoDer')!)!)!;
+
+  // Torso stays centered even with asymmetric raised arm
+  assert.ok(Math.abs(chestPos.x) < 0.06, `Chest should stay near X=0, got ${chestPos.x.toFixed(3)}`);
+  // Left raised hand MUST stay high up inside the raised hand mesh (not hanging down!)
+  assert.ok(handLPos.y > 1.72, `Raised left hand should be high (y > 1.72), got y=${handLPos.y.toFixed(3)}`);
+  assert.ok(foreLPos.y > 1.45, `Raised left forearm should be elevated, got y=${foreLPos.y.toFixed(3)}`);
+  // Right relaxed hand stays low
+  assert.ok(handRPos.y < 1.0, `Relaxed right hand should stay low (y < 1.0), got y=${handRPos.y.toFixed(3)}`);
+});
+
+test('computeAdjustedBoneWorldPositions follows a flexed arm with hand on waist (hand != elbow)', () => {
+  const { root, bones, boneToId } = buildPosedHumanoid({
+    leftArmMode: 'waist',
+    rightArmMode: 'down',
+  });
+  const geom = collectModelGeometryData(root);
+  const zones: BoneZoneData[] = bones.map((b) => {
+    const wp = new THREE.Vector3();
+    b.getWorldPosition(wp);
+    return {
+      id: boneToId.get(b)!,
+      name: b.name,
+      parentId: null,
+      worldPos: wp,
+      classified: classifyBoneRole(b.name),
+    };
+  });
+
+  const adjusted = computeAdjustedBoneWorldPositions(geom, zones);
+  const foreLPos = adjusted.get(boneToId.get(bones.find((b) => b.name === 'AntebrazoIzq')!)!)!;
+  const handLPos = adjusted.get(boneToId.get(bones.find((b) => b.name === 'ManoIzq')!)!)!;
+
+  // Elbow sticks far out laterally (~0.52)
+  assert.ok(foreLPos.x > 0.4, `Flexed elbow should sit far out (x > 0.40), got x=${foreLPos.x.toFixed(3)}`);
+  // Hand MUST fold back INWARD onto the waist (~0.23, y~0.98), closer to torso than the elbow!
+  assert.ok(
+    handLPos.x < foreLPos.x - 0.1,
+    `Hand on waist (${handLPos.x.toFixed(3)}) must be closer to torso than elbow (${foreLPos.x.toFixed(3)})`
+  );
+  assert.ok(
+    handLPos.y >= 0.9 && handLPos.y <= 1.12,
+    `Hand on waist should sit near waist height (0.90..1.12), got y=${handLPos.y.toFixed(3)}`
+  );
+});
+
+test('computeAdjustedBoneWorldPositions anchors feet inside each side sole including a lifted foot', () => {
+  const { root, bones, boneToId } = buildPosedHumanoid({
+    leftArmMode: 'down',
+    rightArmMode: 'down',
+    leftFootLiftY: 0.14,
+  });
+  const geom = collectModelGeometryData(root);
+  const zones: BoneZoneData[] = bones.map((b) => {
+    const wp = new THREE.Vector3();
+    b.getWorldPosition(wp);
+    return {
+      id: boneToId.get(b)!,
+      name: b.name,
+      parentId: null,
+      worldPos: wp,
+      classified: classifyBoneRole(b.name),
+    };
+  });
+
+  const adjusted = computeAdjustedBoneWorldPositions(geom, zones);
+  const footLPos = adjusted.get(boneToId.get(bones.find((b) => b.name === 'PieIzq')!)!)!;
+  const footRPos = adjusted.get(boneToId.get(bones.find((b) => b.name === 'PieDer')!)!)!;
+
+  // Right planted foot (sole 0.00..0.06)
+  assert.ok(
+    footRPos.y >= 0.005 && footRPos.y <= 0.06,
+    `Planted right foot should sit in sole (0.005..0.06), got y=${footRPos.y.toFixed(3)}`
+  );
+  // Left lifted foot (sole 0.14..0.20) — must NOT drop below its real sole!
+  assert.ok(
+    footLPos.y >= 0.145 && footLPos.y <= 0.2,
+    `Lifted left foot should sit in its own sole (0.145..0.20), got y=${footLPos.y.toFixed(3)}`
+  );
+});
+

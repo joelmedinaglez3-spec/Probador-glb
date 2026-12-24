@@ -7,6 +7,8 @@ import {
   Crosshair,
   Download,
   Focus,
+  Maximize2,
+  Minimize2,
   PanelRightClose,
   PanelRightOpen,
   PlayCircle,
@@ -130,6 +132,7 @@ export default function App() {
   const [timelineMode, setTimelineMode] = useState<'keyframes' | 'sequence'>('keyframes');
   const [inspectorOpen, setInspectorOpen] = useState(true);
   const [timelineCollapsed, setTimelineCollapsed] = useState(false);
+  const [isFullscreen, setIsFullscreen] = useState(false);
 
   // Control explícito de propiedad para evitar conflictos entre GLB / Auto / Manual
   const [animationOwner, setAnimationOwner] = useState<AnimationOwner>('none');
@@ -245,6 +248,18 @@ export default function App() {
     const timer = window.setTimeout(() => setNotice(null), 3200);
     return () => clearTimeout(timer);
   }, [notice]);
+
+  // Salir de pantalla completa con la tecla Esc sin perder el modelo ni los ajustes
+  useEffect(() => {
+    if (!isFullscreen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setIsFullscreen(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [isFullscreen]);
 
   // Compilar los 15 movimientos predeterminados para el esqueleto cargado
   const rebuildPresetsFromViewport = useCallback(() => {
@@ -2166,6 +2181,27 @@ export default function App() {
 
           <button
             type="button"
+            onClick={() => setIsFullscreen((prev) => !prev)}
+            className={`inline-flex items-center gap-1.5 px-2 sm:px-2.5 py-1.5 rounded-md text-xs font-medium border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+              isFullscreen
+                ? 'bg-[#e5a93b]/15 border-[#e5a93b]/50 text-[#fef3c7]'
+                : 'bg-white/[0.05] border-white/[0.1] text-[#c9d1d9] hover:text-[#e6edf3] hover:bg-white/[0.1]'
+            }`}
+            title={isFullscreen ? 'Salir de pantalla completa (Esc)' : 'Pantalla completa'}
+            aria-label={isFullscreen ? 'Salir de pantalla completa' : 'Pantalla completa'}
+          >
+            {isFullscreen ? (
+              <Minimize2 className="w-3.5 h-3.5 shrink-0" />
+            ) : (
+              <Maximize2 className="w-3.5 h-3.5 shrink-0" />
+            )}
+            <span className="hidden xl:inline">
+              {isFullscreen ? 'Salir' : 'Pantalla completa'}
+            </span>
+          </button>
+
+          <button
+            type="button"
             onClick={() => fileInputRef.current?.click()}
             disabled={loading}
             className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-semibold bg-[#e5a93b] text-[#0d1117] hover:bg-[#f0b94d] disabled:opacity-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
@@ -2231,7 +2267,13 @@ export default function App() {
       <main className="flex-1 min-h-0 flex flex-col lg:flex-row overflow-hidden">
         {/* Columna izquierda: Visor 3D + Línea de tiempo (desktop) */}
         <div className="flex-1 min-w-0 min-h-0 flex flex-col relative">
-          <div className="flex-1 min-h-[38dvh] relative">
+          <div
+            className={
+              isFullscreen
+                ? 'fixed inset-0 z-50 bg-[#0d1117]'
+                : 'flex-1 min-h-[38dvh] relative'
+            }
+          >
             <Viewport3D
               ref={viewportRef}
               showSkeleton={showSkeleton}
@@ -2248,6 +2290,20 @@ export default function App() {
               onManualBonePositionChanged={setHasUnsavedRigEdits}
               onAutoRigCountsChange={setAutoRigCounts}
             />
+
+            {/* Botón flotante para salir de pantalla completa sin perder el modelo ni los ajustes */}
+            {isFullscreen && (
+              <button
+                type="button"
+                onClick={() => setIsFullscreen(false)}
+                className="fixed top-3 right-3 z-[60] inline-flex items-center gap-1.5 px-3 py-2 rounded-md text-xs font-semibold bg-[#131922] border border-[#e5a93b]/55 text-[#fef3c7] hover:bg-[#1f2937] transition-colors cursor-pointer whitespace-nowrap shadow-lg"
+                title="Salir de pantalla completa (Esc)"
+                aria-label="Salir de pantalla completa"
+              >
+                <Minimize2 className="w-3.5 h-3.5 shrink-0" />
+                <span>Salir de pantalla completa</span>
+              </button>
+            )}
 
             {/* Aviso compacto (error o confirmación) sin desenfoque sobre WebGL */}
             {notice && (
@@ -2277,7 +2333,9 @@ export default function App() {
             {/* Indicador discreto de cámara y botón para volver al modelo de prueba */}
             <div className="pointer-events-none absolute bottom-3 left-3 right-3 flex items-end justify-between gap-2 z-10">
               <p className="hidden sm:block px-2.5 py-1 rounded bg-[#0d1117]/80 text-[11px] text-[#8b949e]">
-                Arrastra para girar · Arrastra el punto dorado para mover el hueso
+                {isFullscreen
+                  ? 'Pulsa Esc o el botón para salir · Arrastra para girar'
+                  : 'Arrastra para girar · Arrastra el punto dorado para mover el hueso'}
               </p>
 
               {!model.isSample && (

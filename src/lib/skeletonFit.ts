@@ -39,6 +39,9 @@ export interface AnatomicalLandmarks {
   torsoCenterX: number;
   torsoCenterZ: number;
   torsoHalfWidth: number;
+  torsoHalfDepth: number;
+  leftLegOuterX: number;
+  rightLegOuterX: number;
   crotchY: number;
   hipY: number;
   waistY: number;
@@ -46,6 +49,7 @@ export interface AnatomicalLandmarks {
   shoulderY: number;
   neckY: number;
   headMinY: number;
+  headMaxY: number;
   headCenterX: number;
   headCenterZ: number;
   headWidth: number;
@@ -224,10 +228,47 @@ export function classifyBoneRole(rawName: string): ClassifiedBone {
 }
 
 /**
- * Recopila los límites reales (ancho, alto, profundidad) y una muestra de vértices
- * en espacio mundo leyendo directamente la geometría de cada malla del modelo.
+ * Lee un vértice en espacio mundo considerando deformación real de SkinnedMesh si existe pose activa.
  */
-export function collectModelGeometryData(root: THREE.Object3D): GeometryBoundsData {
+function readMeshWorldVertex(
+  mesh: THREE.Mesh,
+  posAttr: THREE.BufferAttribute | THREE.InterleavedBufferAttribute,
+  index: number,
+  out: THREE.Vector3,
+  useSkinnedPose: boolean
+): void {
+  out.fromBufferAttribute(posAttr, index);
+  if (useSkinnedPose) {
+    const sk = mesh as THREE.SkinnedMesh;
+    if (
+      sk.isSkinnedMesh &&
+      sk.skeleton &&
+      sk.geometry.attributes.skinIndex &&
+      sk.geometry.attributes.skinWeight &&
+      sk.skeleton.bones.length > 0
+    ) {
+      try {
+        const tmp = out.clone();
+        sk.applyBoneTransform(index, tmp);
+        if (Number.isFinite(tmp.x) && Number.isFinite(tmp.y) && Number.isFinite(tmp.z)) {
+          out.copy(tmp);
+        }
+      } catch {
+        // Fallback seguro al vértice base en reposo si los índices de skin son inválidos
+      }
+    }
+  }
+  out.applyMatrix4(mesh.matrixWorld);
+}
+
+/**
+ * Recopila los límites reales (ancho, alto, profundidad) y una muestra de vértices
+ * en espacio mundo leyendo directamente la geometría (y pose real si es SkinnedMesh).
+ */
+export function collectModelGeometryData(
+  root: THREE.Object3D,
+  useSkinnedPose = true
+): GeometryBoundsData {
   root.updateMatrixWorld(true);
 
   const box = new THREE.Box3();
@@ -235,6 +276,7 @@ export function collectModelGeometryData(root: THREE.Object3D): GeometryBoundsDa
     mesh: THREE.Mesh;
     posAttr: THREE.BufferAttribute | THREE.InterleavedBufferAttribute;
     count: number;
+    hasValidSkin: boolean;
   }> = [];
   const faceMeshHints: Array<{ name: string; center: THREE.Vector3 }> = [];
 
@@ -251,13 +293,28 @@ export function collectModelGeometryData(root: THREE.Object3D): GeometryBoundsDa
       | undefined;
     if (!posAttr || posAttr.count === 0) return;
 
-    meshEntries.push({ mesh, posAttr, count: posAttr.count });
+    let hasValidSkin = false;
+    if (useSkinnedPose) {
+      const sk = mesh as THREE.SkinnedMesh;
+      if (
+        sk.isSkinnedMesh &&
+        sk.skeleton &&
+        sk.geometry.attributes.skinIndex &&
+        sk.geometry.attributes.skinWeight &&
+        sk.skeleton.bones.length > 0
+      ) {
+        sk.skeleton.update();
+        hasValidSkin = true;
+      }
+    }
+
+    meshEntries.push({ mesh, posAttr, count: posAttr.count, hasValidSkin });
     totalVertices += posAttr.count;
 
     // Expandir Box3 usando vértices reales en espacio mundo
     const mBox = new THREE.Box3();
     for (let i = 0; i < posAttr.count; i++) {
-      tmpVec.fromBufferAttribute(posAttr, i).applyMatrix4(mesh.matrixWorld);
+      readMeshWorldVertex(mesh, posAttr, i, tmpVec, hasValidSkin);
       if (Number.isFinite(tmpVec.x) && Number.isFinite(tmpVec.y) && Number.isFinite(tmpVec.z)) {
         mBox.expandByPoint(tmpVec);
         box.expandByPoint(tmpVec);
@@ -289,9 +346,9 @@ export function collectModelGeometryData(root: THREE.Object3D): GeometryBoundsDa
   const step = Math.max(1, Math.ceil(totalVertices / MAX_SAMPLES));
   const coords: number[] = [];
 
-  for (const { mesh, posAttr, count } of meshEntries) {
+  for (const { mesh, posAttr, count, hasValidSkin } of meshEntries) {
     for (let i = 0; i < count; i += step) {
-      tmpVec.fromBufferAttribute(posAttr, i).applyMatrix4(mesh.matrixWorld);
+      readMeshWorldVertex(mesh, posAttr, i, tmpVec, hasValidSkin);
       if (Number.isFinite(tmpVec.x) && Number.isFinite(tmpVec.y) && Number.isFinite(tmpVec.z)) {
         coords.push(tmpVec.x, tmpVec.y, tmpVec.z);
       }
@@ -410,11 +467,29 @@ export function detectModelFrontYaw(
   let strongGeometryVote = false;
 
   // Señal 1: Mallas faciales explícitas (visor, ojos, nariz, boca, etc.)
-  const headBand = sampleBandStats(samples, minY + 0.78 * H, minY + H);
+  // Usar columna central basada en las piernas para que un brazo levantado nunca desvíe el centro de la cabeza
+  const legRefBand = sampleBandStats(samples, minY + 0.1 * H, minY + 0.35 * H);
+  const centralAxisX =
+    legRefBand.count >= 6 ? (legRefBand.minX + legRefBand.maxX) * 0.5 : (box.min.x + box.max.x) * 0.5;
+  const centralAxisZ =
+    legRefBand.count >= 6 ? legRefBand.meanZ : (box.min.z + box.max.z) * 0.5;
+  const headProbeBand = sampleBandStats(
+    samples,
+    minY + 0.72 * H,
+    minY + 0.92 * H,
+    (x, z) =>
+      Math.abs(x - centralAxisX) <= Math.max(H * 0.115, 0.11) &&
+      Math.abs(z - centralAxisZ) <= Math.max(H * 0.25, 0.2)
+  );
+  const headBand = headProbeBand.count >= 6
+    ? headProbeBand
+    : sampleBandStats(samples, minY + 0.78 * H, minY + H);
   if (faceMeshHints.length > 0 && headBand.count > 0) {
+    const headRefX = (headBand.minX + headBand.maxX) * 0.5;
+    const headRefZ = (headBand.minZ + headBand.maxZ) * 0.5;
     for (const hint of faceMeshHints) {
-      const dx = hint.center.x - headBand.meanX;
-      const dz = hint.center.z - headBand.meanZ;
+      const dx = hint.center.x - headRefX;
+      const dz = hint.center.z - headRefZ;
       const len = Math.hypot(dx, dz);
       if (len > H * 0.015) {
         fwdX += (dx / len) * 5.0;
@@ -588,21 +663,76 @@ export function detectModelFrontYaw(
 
 /**
  * Calcula referencias anatómicas reales del cuerpo a partir de los vértices alineados (+Z frente, Y arriba).
+ * Robusto ante poses asimétricas (un brazo levantado sobre la cabeza o mano en la cintura).
  */
 export function computeAnatomicalLandmarks(geom: GeometryBoundsData): AnatomicalLandmarks {
   const { box, size, samples } = geom;
   const minY = box.min.y;
   const maxY = box.max.y;
-  const H = Math.max(size.y, EPS);
+  const rawH = Math.max(size.y, EPS);
   const W = Math.max(size.x, EPS);
   const D = Math.max(size.z, EPS);
 
-  // Centro del torso a partir de vértices centrales
-  const coreBand = sampleBandStats(samples, minY + 0.45 * H, minY + 0.72 * H);
-  const torsoCenterX = coreBand.count > 0 ? (coreBand.minX + coreBand.maxX) * 0.5 : (box.min.x + box.max.x) * 0.5;
-  const torsoCenterZ = coreBand.count > 0 ? coreBand.meanZ : (box.min.z + box.max.z) * 0.5;
+  // 1) Centro X del torso robusto ante poses asimétricas y densidad desigual de vértices
+  //    Usa el punto medio espacial (min+max)/2 de las piernas bajas (sin brazos levantados ni manos en cintura)
+  const lowLegBand = sampleBandStats(samples, minY + 0.1 * rawH, minY + 0.34 * rawH);
+  const midLegBand = sampleBandStats(samples, minY + 0.18 * rawH, minY + 0.38 * rawH);
+  const legMidX =
+    lowLegBand.count >= 6
+      ? (lowLegBand.minX + lowLegBand.maxX) * 0.5
+      : midLegBand.count >= 6
+      ? (midLegBand.minX + midLegBand.maxX) * 0.5
+      : (box.min.x + box.max.x) * 0.5;
 
-  // Detectar estrechamiento del cuello entre 0.74*H y 0.90*H
+  // Refinar con el punto medio de la columna/pelvis dentro de una ventana angosta centrada en las piernas
+  const refLegHalfW =
+    lowLegBand.count >= 6
+      ? Math.max((lowLegBand.maxX - lowLegBand.minX) * 0.5, rawH * 0.08)
+      : rawH * 0.14;
+  const pelvisCenterBand = sampleBandStats(
+    samples,
+    minY + 0.42 * rawH,
+    minY + 0.62 * rawH,
+    (x) => Math.abs(x - legMidX) <= Math.max(refLegHalfW * 1.15, rawH * 0.13)
+  );
+  const torsoCenterX =
+    pelvisCenterBand.count >= 6
+      ? THREE.MathUtils.lerp(legMidX, (pelvisCenterBand.minX + pelvisCenterBand.maxX) * 0.5, 0.5)
+      : legMidX;
+
+  const pelvisZs: number[] = [];
+  for (let i = 0; i < samples.length; i += 3) {
+    const x = samples[i];
+    const y = samples[i + 1];
+    const z = samples[i + 2];
+    if (
+      y >= minY + 0.38 * rawH &&
+      y <= minY + 0.62 * rawH &&
+      Math.abs(x - torsoCenterX) <= Math.max(refLegHalfW * 1.35, rawH * 0.15)
+    ) {
+      pelvisZs.push(z);
+    }
+  }
+  pelvisZs.sort((a, b) => a - b);
+  const torsoCenterZ =
+    pelvisZs.length >= 6
+      ? pelvisZs[Math.floor(pelvisZs.length * 0.5)]
+      : (box.min.z + box.max.z) * 0.5;
+
+  // 2) Estimar altura real de la cabeza ignorando manos levantadas muy por fuera del eje central
+  let bodyTopY = maxY;
+  const centralTopBand = sampleBandStats(
+    samples,
+    minY + 0.55 * rawH,
+    maxY + 1e-4,
+    (x) => Math.abs(x - torsoCenterX) < Math.max(rawH * 0.17, 0.14)
+  );
+  if (centralTopBand.count >= 8 && centralTopBand.maxY > minY + 0.72 * rawH) {
+    bodyTopY = centralTopBand.maxY;
+  }
+  const H = Math.max(bodyTopY - minY, rawH * 0.72, EPS);
+
+  // Detectar estrechamiento del cuello entre 0.74*H y 0.90*H (relativo a bodyTopY)
   let neckY = minY + 0.82 * H;
   let minNeckWidth = Infinity;
   const slices = 12;
@@ -612,7 +742,7 @@ export function computeAnatomicalLandmarks(geom: GeometryBoundsData): Anatomical
       samples,
       y - H * 0.018,
       y + H * 0.018,
-      (x) => Math.abs(x - torsoCenterX) < W * 0.25
+      (x) => Math.abs(x - torsoCenterX) < Math.min(W * 0.25, H * 0.16)
     );
     if (band.count >= 4) {
       const w = band.maxX - band.minX;
@@ -634,8 +764,9 @@ export function computeAnatomicalLandmarks(geom: GeometryBoundsData): Anatomical
       const x = samples[i];
       const vy = samples[i + 1];
       if (Math.abs(vy - y) > H * 0.02) continue;
+      if (Math.abs(x - torsoCenterX) > H * 0.28) continue;
       totalHits++;
-      if (Math.abs(x - torsoCenterX) < W * 0.04) centerHits++;
+      if (Math.abs(x - torsoCenterX) < Math.max(W * 0.035, H * 0.022)) centerHits++;
     }
     if (totalHits >= 8 && centerHits <= Math.max(1, totalHits * 0.06)) {
       crotchY = y + H * 0.02;
@@ -647,63 +778,90 @@ export function computeAnatomicalLandmarks(geom: GeometryBoundsData): Anatomical
   const chestY = hipY + (shoulderY - hipY) * 0.62;
   const waistY = hipY + (shoulderY - hipY) * 0.28;
 
-  // Ancho real del torso (excluyendo brazos extendidos) mediante el percentil central
-  const waistBand = sampleBandStats(
+  // Ancho real de las piernas en la zona pura de pantorrilla/rodilla (nunca incluye manos bajadas)
+  const legOuterBand = sampleBandStats(
     samples,
-    waistY - H * 0.05,
-    waistY + H * 0.05,
-    (x) => Math.abs(x - torsoCenterX) < W * 0.36
+    minY + 0.1 * H,
+    minY + 0.35 * H
   );
-  const chestBandWidth = (() => {
-    const absXs: number[] = [];
-    for (let i = 0; i < samples.length; i += 3) {
-      const vy = samples[i + 1];
-      if (vy >= waistY - 0.04 * H && vy <= waistY + 0.06 * H) {
-        absXs.push(Math.abs(samples[i] - torsoCenterX));
-      }
+  const leftLegOuterX =
+    legOuterBand.count >= 6
+      ? Math.max(legOuterBand.maxX - torsoCenterX, H * 0.08)
+      : Math.max(refLegHalfW, H * 0.1);
+  const rightLegOuterX =
+    legOuterBand.count >= 6
+      ? Math.max(torsoCenterX - legOuterBand.minX, H * 0.08)
+      : Math.max(refLegHalfW, H * 0.1);
+
+  // Ancho real del torso (usa la envoltura del torso sin incluir brazos bajados, codos ni manos en cintura)
+  const torsoHalfWidth = (() => {
+    const legHalfRef = Math.min(leftLegOuterX, rightLegOuterX);
+    const maxTorsoProbe = Math.max(legHalfRef * 1.15, H * 0.115);
+    const band = sampleBandStats(
+      samples,
+      waistY - H * 0.03,
+      chestY + H * 0.04,
+      (x) => Math.abs(x - torsoCenterX) <= maxTorsoProbe
+    );
+    if (band.count >= 8) {
+      const sideMin = Math.min(band.maxX - torsoCenterX, torsoCenterX - band.minX);
+      const sideMax = Math.max(band.maxX - torsoCenterX, torsoCenterX - band.minX);
+      const est = sideMin >= H * 0.06 ? sideMin : sideMax;
+      return THREE.MathUtils.clamp(est, H * 0.065, Math.max(H * 0.145, legHalfRef * 1.05));
     }
-    if (absXs.length < 8) return Math.min(W * 0.22, H * 0.12);
-    absXs.sort((a, b) => a - b);
-    // Percentil 60 en la cintura evita brazos en A-pose o brazos caídos pegados
-    return Math.max(absXs[Math.floor(absXs.length * 0.58)], H * 0.055);
+    return Math.min(Math.max(legHalfRef, H * 0.075), W * 0.32);
   })();
 
-  const torsoHalfWidth = waistBand.count >= 8
-    ? Math.min(Math.max(chestBandWidth, H * 0.06), W * 0.28)
-    : Math.min(W * 0.2, H * 0.11);
+  const torsoDepthBand = sampleBandStats(
+    samples,
+    waistY - H * 0.06,
+    chestY + H * 0.06,
+    (x) => Math.abs(x - torsoCenterX) <= torsoHalfWidth * 1.02
+  );
+  const torsoHalfDepth =
+    torsoDepthBand.count >= 6
+      ? Math.max((torsoDepthBand.maxZ - torsoDepthBand.minZ) * 0.5, H * 0.05)
+      : Math.max(D * 0.35, H * 0.06);
 
-  // Detectar si los brazos están extendidos (T-pose / A-pose)
-  const armSpanBand = sampleBandStats(samples, shoulderY - H * 0.18, shoulderY + H * 0.08);
+  const torsoCenterZRefined =
+    torsoDepthBand.count >= 6 ? torsoDepthBand.meanZ : torsoCenterZ;
+
+  // Detectar si los brazos están extendidos (T-pose / A-pose / levantados)
+  const armSpanBand = sampleBandStats(samples, shoulderY - H * 0.18, maxY + 1e-4);
   const armSpanX = armSpanBand.count > 0 ? armSpanBand.maxX - armSpanBand.minX : W;
   const armSpanRatio = armSpanX / H;
   const armsOutstretched = armSpanRatio > 0.56 || armSpanX > torsoHalfWidth * 3.1;
 
-  // Cabeza
-  const headMinY = Math.min(neckY + H * 0.01, maxY - H * 0.08);
+  // Cabeza (estrictamente dentro del eje central, sin manos levantadas)
+  const headMinY = Math.min(neckY + H * 0.01, bodyTopY - H * 0.08);
   const headBand = sampleBandStats(
     samples,
     headMinY,
-    maxY,
-    (x) => Math.abs(x - torsoCenterX) < Math.max(torsoHalfWidth * 1.4, H * 0.14)
+    bodyTopY + 1e-4,
+    (x) => Math.abs(x - torsoCenterX) < Math.min(Math.max(torsoHalfWidth * 1.35, H * 0.12), H * 0.17)
   );
+  const headMaxY = headBand.count > 0 ? headBand.maxY : bodyTopY;
   const headCenterX = headBand.count > 0 ? (headBand.minX + headBand.maxX) * 0.5 : torsoCenterX;
-  const headCenterZ = headBand.count > 0 ? (headBand.minZ + headBand.maxZ) * 0.5 : torsoCenterZ;
+  const headCenterZ = headBand.count > 0 ? (headBand.minZ + headBand.maxZ) * 0.5 : torsoCenterZRefined;
   const headWidth = headBand.count > 0 ? Math.max(headBand.maxX - headBand.minX, H * 0.08) : H * 0.12;
-  const headDepth = headBand.count > 0 ? Math.max(headBand.maxZ - headBand.minZ, H * 0.08) : D * 0.5;
+  const headDepth = headBand.count > 0 ? Math.max(headBand.maxZ - headBand.minZ, H * 0.08) : Math.max(D * 0.45, H * 0.1);
   const headFrontZ = headBand.count > 0 ? headBand.maxZ : headCenterZ + headDepth * 0.5;
   const headBackZ = headBand.count > 0 ? headBand.minZ : headCenterZ - headDepth * 0.5;
 
   return {
     minY,
-    maxY,
+    maxY: headMaxY,
     height: H,
     width: W,
     depth: D,
     centerX: (box.min.x + box.max.x) * 0.5,
     centerZ: (box.min.z + box.max.z) * 0.5,
     torsoCenterX,
-    torsoCenterZ,
+    torsoCenterZ: torsoCenterZRefined,
     torsoHalfWidth,
+    torsoHalfDepth,
+    leftLegOuterX,
+    rightLegOuterX,
     crotchY,
     hipY,
     waistY,
@@ -711,6 +869,7 @@ export function computeAnatomicalLandmarks(geom: GeometryBoundsData): Anatomical
     shoulderY,
     neckY,
     headMinY,
+    headMaxY,
     headCenterX,
     headCenterZ,
     headWidth,
@@ -777,88 +936,480 @@ function findNearestVertexCentroid(
   return out;
 }
 
+interface ArmVoxel {
+  sx: number;
+  sy: number;
+  sz: number;
+  count: number;
+  x: number;
+  y: number;
+  z: number;
+  dist: number;
+  parent: number;
+}
+
+interface ArmChainResult {
+  shoulder: THREE.Vector3;
+  upperArm: THREE.Vector3;
+  forearm: THREE.Vector3;
+  hand: THREE.Vector3;
+  tip: THREE.Vector3;
+  /** Vértices muestreados pertenecientes al brazo para evitar que el ajuste final los jale al torso */
+  armSamples: Float32Array;
+}
+
 /**
- * Extrae los vértices de un brazo (izquierdo +X o derecho -X) parametrizados a lo largo
- * del brazo (0 = hombro, 1 = punta de la mano).
+ * Traza la cadena real de un brazo (izquierdo +X o derecho -X) usando distancia geodésica
+ * sobre voxels de los vértices reales del brazo.
+ * Soporta brazos caídos, T-pose, A-pose, brazos levantados sobre la cabeza y brazos flexionados
+ * con la mano apoyada en la cintura.
  */
-function sampleArmAtFraction(
+function traceArmChain(
   samples: Float32Array,
   lm: AnatomicalLandmarks,
-  side: 'left' | 'right',
-  t: number
-): THREE.Vector3 {
+  boxMaxY: number,
+  side: 'left' | 'right'
+): ArmChainResult {
   const dir = side === 'left' ? 1 : -1;
-  const yLow = lm.hipY - lm.height * 0.16;
-  const yHigh = lm.neckY + lm.height * 0.04;
-  const innerX = lm.torsoHalfWidth * 0.92;
+  const H = lm.height;
+  const cellSize = THREE.MathUtils.clamp(H * 0.028, 0.018, 0.075);
+  const yLow = lm.minY + H * 0.16;
+  const yHigh = Math.max(boxMaxY, lm.headMaxY) + 1e-4;
+  const headRadius = Math.max(lm.headWidth, lm.headDepth) * 0.56;
 
-  const armPts: Array<{ x: number; y: number; z: number; dist: number }> = [];
-  let maxDist = 0;
+  // Colectar solo vértices pertenecientes al brazo del lado indicado (excluyendo torso, cabeza y piernas)
+  const voxelMap = new Map<string, ArmVoxel>();
+  const armRaw: number[] = [];
+
+  const legOuter = side === 'left' ? lm.leftLegOuterX : lm.rightLegOuterX;
+  const torsoTol = Math.max(H * 0.008, 0.006);
 
   for (let i = 0; i < samples.length; i += 3) {
     const x = samples[i];
     const y = samples[i + 1];
     const z = samples[i + 2];
     if (y < yLow || y > yHigh) continue;
+
     const relX = (x - lm.torsoCenterX) * dir;
-    if (relX < innerX) continue;
-    const dist = Math.hypot(relX - innerX, (y - lm.shoulderY) * (lm.armsOutstretched ? 0.45 : 1.0));
-    armPts.push({ x, y, z, dist });
-    if (dist > maxDist) maxDist = dist;
+    if (relX < lm.torsoHalfWidth * 0.65) continue;
+
+    // Zona por encima del cuello: incluir brazos levantados, excluir el cilindro central de la cabeza
+    if (y > lm.neckY + H * 0.01) {
+      const dh = Math.hypot(x - lm.headCenterX, z - lm.headCenterZ);
+      if (dh <= headRadius * 1.04) continue;
+    } else if (y >= lm.hipY - H * 0.02) {
+      // Zona torso/cintura: excluir estrictamente la caja real del torso para evitar fugas por la pared del pecho
+      const inTorsoX = relX <= lm.torsoHalfWidth + torsoTol;
+      const inTorsoZ = Math.abs(z - lm.torsoCenterZ) <= lm.torsoHalfDepth + torsoTol;
+      if (inTorsoX && inTorsoZ) continue;
+      // En el borde mismo del torso sin sobresalir ni en X ni en Z, omitir
+      if (relX < lm.torsoHalfWidth * 0.99) continue;
+    } else {
+      // Debajo de la cadera: excluir estrictamente la columna real de la pierna de ese lado
+      if (relX <= legOuter + torsoTol) continue;
+    }
+
+    armRaw.push(x, y, z);
+
+    const ix = Math.round(x / cellSize);
+    const iy = Math.round(y / cellSize);
+    const iz = Math.round(z / cellSize);
+    const key = `${ix},${iy},${iz}`;
+    let v = voxelMap.get(key);
+    if (!v) {
+      v = { sx: 0, sy: 0, sz: 0, count: 0, x: 0, y: 0, z: 0, dist: Infinity, parent: -1 };
+      voxelMap.set(key, v);
+    }
+    v.sx += x;
+    v.sy += y;
+    v.sz += z;
+    v.count++;
   }
 
-  // Fallback si el brazo está muy pegado al cuerpo
-  if (armPts.length < 12) {
-    const armX = lm.torsoCenterX + dir * (lm.torsoHalfWidth + lm.height * 0.035);
-    const yTarget = lm.shoulderY - t * (lm.shoulderY - lm.hipY + lm.height * 0.06);
-    const near = findNearestVertexCentroid(
-      samples,
-      new THREE.Vector3(armX, yTarget, lm.torsoCenterZ),
-      20,
-      (x, y) => (x - lm.torsoCenterX) * dir > lm.torsoHalfWidth * 0.55 && Math.abs(y - yTarget) < lm.height * 0.09
+  const voxels = Array.from(voxelMap.values());
+  for (const v of voxels) {
+    v.x = v.sx / v.count;
+    v.y = v.sy / v.count;
+    v.z = v.sz / v.count;
+  }
+
+  const shoulderAnchor = new THREE.Vector3(
+    lm.torsoCenterX + dir * lm.torsoHalfWidth * 0.96,
+    lm.shoulderY,
+    lm.torsoCenterZ
+  );
+
+  // Fallback si el brazo está totalmente pegado al cuerpo con poquísimos vértices externos
+  if (voxels.length < 4) {
+    const armX = lm.torsoCenterX + dir * (lm.torsoHalfWidth + H * 0.032);
+    const sampleFallback = (t: number): THREE.Vector3 => {
+      const yTarget = lm.shoulderY - t * (lm.shoulderY - lm.hipY + H * 0.06);
+      const near = findNearestVertexCentroid(
+        samples,
+        new THREE.Vector3(armX, yTarget, lm.torsoCenterZ),
+        18,
+        (x, y) =>
+          (x - lm.torsoCenterX) * dir > lm.torsoHalfWidth * 0.55 &&
+          Math.abs(y - yTarget) < H * 0.09
+      );
+      return near ?? new THREE.Vector3(armX, yTarget, lm.torsoCenterZ);
+    };
+    const upperArm = sampleFallback(0.16);
+    const shoulder = new THREE.Vector3(
+      THREE.MathUtils.lerp(lm.torsoCenterX + dir * lm.torsoHalfWidth * 0.55, upperArm.x, 0.38),
+      THREE.MathUtils.lerp(lm.shoulderY, upperArm.y, 0.3),
+      THREE.MathUtils.lerp(lm.torsoCenterZ, upperArm.z, 0.45)
     );
-    return (
-      near ??
-      new THREE.Vector3(armX, yTarget, lm.torsoCenterZ)
-    );
+    return {
+      shoulder,
+      upperArm,
+      forearm: sampleFallback(0.52),
+      hand: sampleFallback(0.86),
+      tip: sampleFallback(0.98),
+      armSamples: new Float32Array(armRaw),
+    };
   }
 
-  // Tomar la ventana alrededor de t (ordenando por distancia desde el hombro)
-  armPts.sort((a, b) => a.dist - b.dist);
-  const centerIdx = Math.min(armPts.length - 1, Math.max(0, Math.floor(t * (armPts.length - 1))));
-  const halfWin = Math.max(6, Math.floor(armPts.length * 0.08));
-  const start = Math.max(0, centerIdx - halfWin);
-  const end = Math.min(armPts.length, centerIdx + halfWin + 1);
-
-  const centroid = new THREE.Vector3();
-  const count = end - start;
-  for (let i = start; i < end; i++) {
-    centroid.x += armPts[i].x;
-    centroid.y += armPts[i].y;
-    centroid.z += armPts[i].z;
+  // Semilla: voxel más cercano al hombro real (penalizando altura alejada del hombro)
+  let seedIdx = 0;
+  let bestSeedScore = Infinity;
+  for (let i = 0; i < voxels.length; i++) {
+    const v = voxels[i];
+    const relX = (v.x - lm.torsoCenterX) * dir;
+    const dx = Math.max(0, relX - lm.torsoHalfWidth * 0.92);
+    const dy = v.y - lm.shoulderY;
+    const dz = v.z - lm.torsoCenterZ;
+    // Priorizar el punto de unión del brazo cerca de la altura del hombro
+    const score = dx * dx + dy * dy * 1.9 + dz * dz;
+    if (score < bestSeedScore) {
+      bestSeedScore = score;
+      seedIdx = i;
+    }
   }
-  centroid.divideScalar(Math.max(count, 1));
-  return centroid;
+
+  // Dijkstra geodésico sobre la malla de voxels del brazo (con puenteo automático si la mano está separada o la malla es escasa)
+  const visited = new Uint8Array(voxels.length);
+  voxels[seedIdx].dist = 0;
+  // Adyacencia 26-vecinos estricta (√3 ≈ 1.732): evita atajar en diagonal por el interior de un codo flexionado
+  const maxNeighborDist = cellSize * 1.95;
+  const maxNeighborDist2 = maxNeighborDist * maxNeighborDist;
+  const maxBridgeDist = Math.max(H * 0.16, cellSize * 5.0);
+
+  let reachedCount = 0;
+  while (reachedCount < voxels.length) {
+    // Seleccionar voxel no visitado con menor distancia geodésica
+    let u = -1;
+    let bestD = Infinity;
+    for (let i = 0; i < voxels.length; i++) {
+      if (!visited[i] && voxels[i].dist < bestD) {
+        bestD = voxels[i].dist;
+        u = i;
+      }
+    }
+
+    // Si hay un grupo desconectado (ej. mano separada del antebrazo), conectar al voxel alcanzado más cercano
+    if (u === -1) {
+      let bridgeFrom = -1;
+      let bridgeTo = -1;
+      let bridgeD = Infinity;
+      for (let i = 0; i < voxels.length; i++) {
+        if (!visited[i]) continue;
+        const vi = voxels[i];
+        for (let j = 0; j < voxels.length; j++) {
+          if (visited[j]) continue;
+          const vj = voxels[j];
+          const d = Math.hypot(vi.x - vj.x, vi.y - vj.y, vi.z - vj.z);
+          if (d < bridgeD) {
+            bridgeD = d;
+            bridgeFrom = i;
+            bridgeTo = j;
+          }
+        }
+      }
+      if (bridgeTo >= 0 && bridgeFrom >= 0 && bridgeD <= maxBridgeDist) {
+        voxels[bridgeTo].dist = voxels[bridgeFrom].dist + bridgeD;
+        voxels[bridgeTo].parent = bridgeFrom;
+        u = bridgeTo;
+      } else {
+        break;
+      }
+    }
+
+    visited[u] = 1;
+    reachedCount++;
+    const vu = voxels[u];
+
+    for (let v = 0; v < voxels.length; v++) {
+      if (visited[v]) continue;
+      const vv = voxels[v];
+      const dx = vv.x - vu.x;
+      const dy = vv.y - vu.y;
+      const dz = vv.z - vu.z;
+      const d2 = dx * dx + dy * dy + dz * dz;
+      if (d2 > maxNeighborDist2) continue;
+      const nd = vu.dist + Math.sqrt(d2);
+      if (nd < vv.dist) {
+        vv.dist = nd;
+        vv.parent = u;
+      }
+    }
+  }
+
+  // Encontrar la punta real del brazo (mayor distancia geodésica desde el hombro)
+  // En mano-en-cintura: la mano está más lejos geodésicamente que el codo aunque esté más cerca en línea recta!
+  let tipIdx = seedIdx;
+  let maxGeoDist = 0;
+  for (let i = 0; i < voxels.length; i++) {
+    if (visited[i] && voxels[i].dist > maxGeoDist) {
+      maxGeoDist = voxels[i].dist;
+      tipIdx = i;
+    }
+  }
+
+  // Reconstruir polilínea de centroide desde el hombro hasta la punta
+  const pathIndices: number[] = [];
+  let cur = tipIdx;
+  const guard = new Set<number>();
+  while (cur !== -1 && !guard.has(cur)) {
+    guard.add(cur);
+    pathIndices.push(cur);
+    cur = voxels[cur].parent;
+  }
+  pathIndices.reverse();
+
+  // Convertir a puntos y refinar cada nodo con los vértices cercanos de su misma sección geodésica
+  const rawPts = pathIndices.map((idx) => new THREE.Vector3(voxels[idx].x, voxels[idx].y, voxels[idx].z));
+
+  // Si la polilínea es muy corta, interpolar entre hombro y punta
+  const armPoints = rawPts.length >= 2 ? rawPts : [shoulderAnchor.clone(), rawPts[0] ?? shoulderAnchor.clone()];
+
+  // Suavizado ligero conservando los extremos exactos del brazo (evita zig-zag entre voxels)
+  const smoothPts = armPoints.map((p, i) => {
+    if (i === 0 || i === armPoints.length - 1) return p.clone();
+    return armPoints[i - 1]
+      .clone()
+      .multiplyScalar(0.25)
+      .addScaledVector(p, 0.5)
+      .addScaledVector(armPoints[i + 1], 0.25);
+  });
+
+  // Calcular longitud acumulada del brazo
+  const cumLen: number[] = [0];
+  let totalLen = 0;
+  for (let i = 1; i < smoothPts.length; i++) {
+    totalLen += smoothPts[i].distanceTo(smoothPts[i - 1]);
+    cumLen.push(totalLen);
+  }
+
+  const armSamples = new Float32Array(armRaw);
+
+  const samplePolylineAt = (t: number): THREE.Vector3 => {
+    if (totalLen <= EPS) return smoothPts[0].clone();
+    const targetLen = THREE.MathUtils.clamp(t, 0, 1) * totalLen;
+    let p = smoothPts[smoothPts.length - 1].clone();
+    for (let i = 1; i < cumLen.length; i++) {
+      if (cumLen[i] >= targetLen) {
+        const segLen = Math.max(cumLen[i] - cumLen[i - 1], EPS);
+        const alpha = (targetLen - cumLen[i - 1]) / segLen;
+        p = smoothPts[i - 1].clone().lerp(smoothPts[i], alpha);
+        break;
+      }
+    }
+    // Centrar dentro de los vértices reales del brazo cercanos a este punto (sin saltar al torso)
+    if (armSamples.length >= 9) {
+      const localArmCentroid = findNearestVertexCentroid(armSamples, p, 16);
+      if (localArmCentroid && localArmCentroid.distanceTo(p) <= cellSize * 2.2) {
+        p.lerp(localArmCentroid, 0.65);
+      }
+    }
+    return p;
+  };
+
+  // Usar centroides en las fracciones geodésicas del brazo
+  const upperArm = samplePolylineAt(0.14);
+  const hand = samplePolylineAt(0.86);
+  const tip = samplePolylineAt(0.98);
+
+  // Para el antebrazo/codo: si hay una zona claramente sobresaliente fuera de la recta hombro→mano
+  // (brazo flexionado, ej. mano en la cintura), ubicar el codo exactamente en ese vértice real
+  let forearm = samplePolylineAt(0.5);
+  const chord = hand.clone().sub(upperArm);
+  const chordLen = chord.length();
+  const bendThreshold = Math.max(H * 0.075, chordLen * 0.28);
+  const tmpV = new THREE.Vector3();
+  const chordDir = chordLen > EPS ? chord.clone().divideScalar(chordLen) : new THREE.Vector3(0, -1, 0);
+
+  let maxPerp = 0;
+  let bestElbowVoxel: THREE.Vector3 | null = null;
+  for (let i = 0; i < voxels.length; i++) {
+    if (!visited[i]) continue;
+    const v = voxels[i];
+    tmpV.set(v.x, v.y, v.z);
+    // Solo considerar voxels proyectados entre el hombro y la mano (no punta más allá de la mano)
+    const proj = tmpV.clone().sub(upperArm).dot(chordDir);
+    if (proj < -H * 0.04 || proj > chordLen + H * 0.04) continue;
+    const d = pointToSegmentDistance(tmpV, upperArm, hand);
+    if (d > maxPerp) {
+      maxPerp = d;
+      bestElbowVoxel = tmpV.clone();
+    }
+  }
+  if (bestElbowVoxel && maxPerp >= bendThreshold) {
+    forearm = bestElbowVoxel;
+    if (armSamples.length >= 9) {
+      const localElbow = findNearestVertexCentroid(armSamples, forearm, 14);
+      if (localElbow && localElbow.distanceTo(forearm) <= cellSize * 2.2) {
+        forearm.lerp(localElbow, 0.55);
+      }
+    }
+  }
+
+  // Hombro: conecta limpiamente pecho con el inicio real del brazo
+  const shoulder = new THREE.Vector3(
+    THREE.MathUtils.lerp(lm.torsoCenterX + dir * lm.torsoHalfWidth * 0.55, upperArm.x, 0.38),
+    THREE.MathUtils.lerp(lm.shoulderY, upperArm.y, 0.32),
+    THREE.MathUtils.lerp(lm.torsoCenterZ, upperArm.z, 0.45)
+  );
+
+  return { shoulder, upperArm, forearm, hand, tip, armSamples };
+}
+
+interface FootBoundsInfo {
+  minY: number;
+  maxY: number;
+  minX: number;
+  maxX: number;
+  meanX: number;
+  minZ: number;
+  maxZ: number;
+  meanZ: number;
+  hasVertices: boolean;
 }
 
 /**
- * Muestrea una pierna (izquierda +X o derecha -X) en una fracción vertical t (0 = muslo superior, 1 = planta del pie).
+ * Obtiene los límites reales de la suela/pie para un lado (izquierdo +X o derecho -X),
+ * soportando pies asimétricos o ligeramente levantados.
+ */
+function computeSideFootBounds(
+  samples: Float32Array,
+  lm: AnatomicalLandmarks,
+  side: 'left' | 'right'
+): FootBoundsInfo {
+  const dir = side === 'left' ? 1 : -1;
+  const sideMinFilter = (x: number) => (x - lm.torsoCenterX) * dir > lm.height * 0.005;
+
+  // Buscar el mínimo Y real en la mitad inferior de esa pierna
+  let sideMinY = Infinity;
+  const lowerYMax = lm.hipY - (lm.hipY - lm.minY) * 0.55;
+  for (let i = 0; i < samples.length; i += 3) {
+    const x = samples[i];
+    const y = samples[i + 1];
+    if (y > lowerYMax) continue;
+    if (!sideMinFilter(x)) continue;
+    if (y < sideMinY) sideMinY = y;
+  }
+
+  if (!Number.isFinite(sideMinY)) {
+    sideMinY = lm.minY;
+  }
+
+  const footBandHeight = Math.max(lm.height * 0.075, 0.04);
+  let footBand = sampleBandStats(samples, sideMinY, sideMinY + footBandHeight, sideMinFilter);
+  if (footBand.count < 4) {
+    footBand = sampleBandStats(
+      samples,
+      sideMinY,
+      sideMinY + Math.max(lm.height * 0.12, 0.06),
+      (x) => (x - lm.torsoCenterX) * dir >= -0.01
+    );
+  }
+
+  if (footBand.count >= 4) {
+    return {
+      minY: footBand.minY,
+      maxY: Math.max(footBand.maxY, footBand.minY + lm.height * 0.02),
+      minX: footBand.minX,
+      maxX: footBand.maxX,
+      meanX: footBand.meanX,
+      minZ: footBand.minZ,
+      maxZ: footBand.maxZ,
+      meanZ: footBand.meanZ,
+      hasVertices: true,
+    };
+  }
+
+  const fallbackX = lm.torsoCenterX + dir * Math.max(lm.torsoHalfWidth * 0.55, lm.height * 0.055);
+  return {
+    minY: sideMinY,
+    maxY: sideMinY + lm.height * 0.055,
+    minX: fallbackX - lm.height * 0.03,
+    maxX: fallbackX + lm.height * 0.03,
+    meanX: fallbackX,
+    minZ: lm.torsoCenterZ - lm.height * 0.04,
+    maxZ: lm.torsoCenterZ + lm.height * 0.08,
+    meanZ: lm.torsoCenterZ + lm.height * 0.02,
+    hasVertices: false,
+  };
+}
+
+/**
+ * Muestrea una pierna (izquierda +X o derecha -X) usando la suela real de ese lado.
+ * t = 0 es muslo superior, t = 1 es la suela del pie.
  */
 function sampleLegAtFraction(
   samples: Float32Array,
   lm: AnatomicalLandmarks,
   side: 'left' | 'right',
-  t: number
+  t: number,
+  footBounds: FootBoundsInfo
 ): THREE.Vector3 {
   const dir = side === 'left' ? 1 : -1;
-  const targetY = lm.hipY - t * (lm.hipY - lm.minY);
-  const bandHalf = lm.height * (t > 0.88 ? 0.05 : 0.065);
+  const legBottomY = footBounds.minY;
+  const targetY = lm.hipY - t * (lm.hipY - legBottomY);
 
+  // Para el pie: ubicarlo dentro del pie real justo sobre la suela (nunca por debajo)
+  if (t >= 0.88) {
+    const footThickness = Math.max(footBounds.maxY - footBounds.minY, lm.height * 0.02);
+    const soleMinOffset = Math.max(lm.height * 0.006, 0.004);
+    const soleClearance = THREE.MathUtils.clamp(
+      footThickness * 0.34,
+      soleMinOffset,
+      Math.max(soleMinOffset, footThickness - soleMinOffset)
+    );
+    const ankleBand = sampleBandStats(
+      samples,
+      footBounds.maxY,
+      footBounds.maxY + lm.height * 0.12,
+      (x) => (x - lm.torsoCenterX) * dir > lm.height * 0.005
+    );
+    const x =
+      ankleBand.count >= 4
+        ? THREE.MathUtils.lerp(footBounds.meanX, ankleBand.meanX, 0.6)
+        : footBounds.meanX;
+    // En vista lateral, el tobillo/pie queda ligeramente atrás del centro del zapato, alineado bajo la pantorrilla
+    const z =
+      ankleBand.count >= 4
+        ? THREE.MathUtils.lerp(footBounds.meanZ, ankleBand.meanZ, 0.65)
+        : THREE.MathUtils.lerp(footBounds.minZ, footBounds.maxZ, 0.38);
+    const y = THREE.MathUtils.clamp(
+      footBounds.minY + soleClearance,
+      footBounds.minY + soleMinOffset,
+      footBounds.maxY - soleMinOffset * 0.5
+    );
+    return new THREE.Vector3(x, y, z);
+  }
+
+  const bandHalf = lm.height * 0.065;
+  const legOuter = side === 'left' ? lm.leftLegOuterX : lm.rightLegOuterX;
+  const maxLegRelX = t < 0.35 ? legOuter + lm.height * 0.015 : Infinity;
   const band = sampleBandStats(
     samples,
     targetY - bandHalf,
     targetY + bandHalf,
-    (x) => (x - lm.torsoCenterX) * dir > lm.height * 0.005
+    (x) => {
+      const relX = (x - lm.torsoCenterX) * dir;
+      return relX > lm.height * 0.005 && relX <= maxLegRelX;
+    }
   );
 
   if (band.count >= 4) {
@@ -878,21 +1429,28 @@ function sampleLegAtFraction(
 /**
  * Mantiene cualquier punto estrictamente dentro de la caja real del modelo con margen interior.
  */
-function clampInsideBox(p: THREE.Vector3, box: THREE.Box3, marginRatio = 0.025): THREE.Vector3 {
+function clampInsideBox(
+  p: THREE.Vector3,
+  box: THREE.Box3,
+  marginRatio = 0.025,
+  minYMarginRatio?: number
+): THREE.Vector3 {
   const size = box.getSize(new THREE.Vector3());
   const mx = size.x * marginRatio;
-  const my = size.y * marginRatio;
+  const myBottom = size.y * (minYMarginRatio ?? marginRatio);
+  const myTop = size.y * marginRatio;
   const mz = size.z * marginRatio;
   p.x = THREE.MathUtils.clamp(p.x, box.min.x + mx, box.max.x - mx);
-  p.y = THREE.MathUtils.clamp(p.y, box.min.y + my, box.max.y - my);
+  p.y = THREE.MathUtils.clamp(p.y, box.min.y + myBottom, box.max.y - myTop);
   p.z = THREE.MathUtils.clamp(p.z, box.min.z + mz, box.max.z - mz);
   return p;
 }
 
 /**
  * Calcula las nuevas posiciones mundiales ideales para cada hueso del esqueleto
- * basándose en su nombre, su rol anatómico, su altura y los vértices reales cercanos.
- * Garantiza que ningún hueso quede flotando fuera de la malla.
+ * basándose en su nombre, su rol anatómico, su altura y la pose real de los vértices.
+ * Garantiza que ningún hueso quede flotando fuera de la malla, que brazos levantados o
+ * flexionados con mano en cintura se sigan exactamente y que los pies queden en las suelas.
  */
 export function computeAdjustedBoneWorldPositions(
   geom: GeometryBoundsData,
@@ -902,66 +1460,48 @@ export function computeAdjustedBoneWorldPositions(
   const { samples, box } = geom;
   const result = new Map<string, THREE.Vector3>();
 
-  // Precalcular puntos base de manos y brazos por lado
+  // Trazar cadenas reales de brazos siguiendo la pose actual (levantados, doblados o mano en cintura)
   const armTargets = {
-    left: {
-      shoulder: sampleArmAtFraction(samples, lm, 'left', 0.04),
-      upperArm: sampleArmAtFraction(samples, lm, 'left', 0.16),
-      forearm: sampleArmAtFraction(samples, lm, 'left', 0.52),
-      hand: sampleArmAtFraction(samples, lm, 'left', 0.86),
-      tip: sampleArmAtFraction(samples, lm, 'left', 0.98),
-    },
-    right: {
-      shoulder: sampleArmAtFraction(samples, lm, 'right', 0.04),
-      upperArm: sampleArmAtFraction(samples, lm, 'right', 0.16),
-      forearm: sampleArmAtFraction(samples, lm, 'right', 0.52),
-      hand: sampleArmAtFraction(samples, lm, 'right', 0.86),
-      tip: sampleArmAtFraction(samples, lm, 'right', 0.98),
-    },
+    left: traceArmChain(samples, lm, box.max.y, 'left'),
+    right: traceArmChain(samples, lm, box.max.y, 'right'),
   };
 
-  // Ajustar hombros para que conecten suavemente entre pecho y brazo
-  for (const side of ['left', 'right'] as const) {
-    const dir = side === 'left' ? 1 : -1;
-    const shoulder = armTargets[side].shoulder;
-    shoulder.x = THREE.MathUtils.lerp(
-      lm.torsoCenterX + dir * lm.torsoHalfWidth * 0.55,
-      armTargets[side].upperArm.x,
-      0.38
-    );
-    shoulder.y = THREE.MathUtils.lerp(lm.shoulderY, armTargets[side].upperArm.y, 0.3);
-    shoulder.z = THREE.MathUtils.lerp(lm.torsoCenterZ, armTargets[side].upperArm.z, 0.45);
-  }
+  // Calcular límites reales de cada pie/suela por separado
+  const footBounds = {
+    left: computeSideFootBounds(samples, lm, 'left'),
+    right: computeSideFootBounds(samples, lm, 'right'),
+  };
 
   // Precalcular puntos base de piernas
   const legTargets = {
     left: {
-      thigh: sampleLegAtFraction(samples, lm, 'left', 0.05),
-      shin: sampleLegAtFraction(samples, lm, 'left', 0.52),
-      foot: sampleLegAtFraction(samples, lm, 'left', 0.92),
+      thigh: sampleLegAtFraction(samples, lm, 'left', 0.05, footBounds.left),
+      shin: sampleLegAtFraction(samples, lm, 'left', 0.52, footBounds.left),
+      foot: sampleLegAtFraction(samples, lm, 'left', 0.94, footBounds.left),
     },
     right: {
-      thigh: sampleLegAtFraction(samples, lm, 'right', 0.05),
-      shin: sampleLegAtFraction(samples, lm, 'right', 0.52),
-      foot: sampleLegAtFraction(samples, lm, 'right', 0.92),
+      thigh: sampleLegAtFraction(samples, lm, 'right', 0.05, footBounds.right),
+      shin: sampleLegAtFraction(samples, lm, 'right', 0.52, footBounds.right),
+      foot: sampleLegAtFraction(samples, lm, 'right', 0.94, footBounds.right),
     },
   };
 
-  // Detectar punta del pie real hacia adelante (+Z)
+  // Detectar punta real del pie hacia adelante (+Z) apoyada en la suela de ese lado
   const calcToePos = (side: 'left' | 'right'): THREE.Vector3 => {
-    const dir = side === 'left' ? 1 : -1;
-    const footBand = sampleBandStats(
-      samples,
-      lm.minY,
-      lm.minY + lm.height * 0.075,
-      (x) => (x - lm.torsoCenterX) * dir > lm.height * 0.005
-    );
+    const fb = footBounds[side];
     const footBase = legTargets[side].foot;
-    if (footBand.count >= 4) {
-      const toeZ = THREE.MathUtils.lerp(footBand.meanZ, footBand.maxZ, 0.65);
-      return new THREE.Vector3(footBand.meanX, lm.minY + lm.height * 0.025, toeZ);
+    const soleMinOffset = Math.max(lm.height * 0.006, 0.004);
+    const footThickness = Math.max(fb.maxY - fb.minY, lm.height * 0.02);
+    const toeY = THREE.MathUtils.clamp(
+      fb.minY + Math.min(footThickness * 0.28, lm.height * 0.02),
+      fb.minY + soleMinOffset,
+      fb.maxY - soleMinOffset * 0.5
+    );
+    if (fb.hasVertices) {
+      const toeZ = THREE.MathUtils.lerp(fb.meanZ, fb.maxZ, 0.65);
+      return new THREE.Vector3(fb.meanX, toeY, toeZ);
     }
-    return new THREE.Vector3(footBase.x, lm.minY + lm.height * 0.025, footBase.z + lm.depth * 0.14);
+    return new THREE.Vector3(footBase.x, toeY, footBase.z + lm.depth * 0.14);
   };
 
   const toeTargets = {
@@ -975,7 +1515,7 @@ export function computeAdjustedBoneWorldPositions(
       samples,
       y - lm.height * 0.045,
       y + lm.height * 0.045,
-      (x) => Math.abs(x - lm.torsoCenterX) <= lm.torsoHalfWidth * 1.15
+      (x) => Math.abs(x - lm.torsoCenterX) <= lm.torsoHalfWidth * 1.05
     );
     if (band.count >= 4) {
       return new THREE.Vector3(lm.torsoCenterX, y, band.meanZ);
@@ -983,8 +1523,8 @@ export function computeAdjustedBoneWorldPositions(
     return new THREE.Vector3(lm.torsoCenterX, y, lm.torsoCenterZ);
   };
 
-  // Altura de la cabeza
-  const headH = Math.max(lm.maxY - lm.headMinY, lm.height * 0.09);
+  // Altura de la cabeza (real, sin confundir manos levantadas)
+  const headH = Math.max(lm.headMaxY - lm.headMinY, lm.height * 0.09);
 
   // Ordenar: padres/principales primero, dedos después
   const nonFingerBones = bones.filter((b) => b.classified.role !== 'finger');
@@ -1014,7 +1554,7 @@ export function computeAdjustedBoneWorldPositions(
 
     switch (role) {
       case 'root': {
-        target = new THREE.Vector3(lm.torsoCenterX, lm.minY + lm.height * 0.02, lm.torsoCenterZ);
+        target = new THREE.Vector3(lm.torsoCenterX, lm.minY + Math.max(lm.height * 0.012, 0.006), lm.torsoCenterZ);
         break;
       }
       case 'hips': {
@@ -1092,8 +1632,8 @@ export function computeAdjustedBoneWorldPositions(
       case 'jaw': {
         target = new THREE.Vector3(
           lm.headCenterX,
-          lm.headMinY + headH * 0.20,
-          lm.headFrontZ - lm.headDepth * 0.30
+          lm.headMinY + headH * 0.2,
+          lm.headFrontZ - lm.headDepth * 0.3
         );
         break;
       }
@@ -1130,7 +1670,6 @@ export function computeAdjustedBoneWorldPositions(
         break;
       }
       default: {
-        // Hueso genérico / no reconocido: ajustar al centro de los vértices cercanos en su altura y lado
         const clampedOrig = clampInsideBox(bone.worldPos.clone(), box, 0.04);
         const zoneFilter = (x: number, y: number) => {
           const sameHeight = Math.abs(y - clampedOrig.y) < lm.height * 0.12;
@@ -1145,33 +1684,100 @@ export function computeAdjustedBoneWorldPositions(
       }
     }
 
-    // Ajuste final de seguridad: acercar cada hueso al centro de los vértices reales cercanos de su zona
-    // (evita que cualquier hueso quede flotando fuera de la malla incluso en cuerpos asimétricos)
-    if (role !== 'root' && role !== 'eye' && role !== 'lip' && role !== 'nose' && role !== 'tongue' && role !== 'jaw') {
-      const localFilter =
-        role === 'hips' || role === 'spine' || role === 'chest' || role === 'neck' || role === 'head'
-          ? (x: number, y: number) =>
-              Math.abs(y - target.y) < lm.height * 0.09 &&
-              Math.abs(x - target.x) < lm.torsoHalfWidth * 1.2
-          : (x: number, y: number) =>
-              Math.abs(y - target.y) < lm.height * 0.11 &&
-              (x - lm.torsoCenterX) * dir >= -lm.height * 0.02;
-
+    // Ajuste final de seguridad respetando estrictamente la zona anatómica de cada hueso
+    if (role === 'hips' || role === 'spine' || role === 'chest' || role === 'neck' || role === 'head') {
+      const localFilter = (x: number, y: number) =>
+        Math.abs(y - target.y) < lm.height * 0.09 &&
+        Math.abs(x - target.x) < lm.torsoHalfWidth * 1.15;
       const localCentroid = findNearestVertexCentroid(samples, target, 18, localFilter);
       if (localCentroid) {
-        // Para torso mantenemos el eje central X para simetría limpia
-        if (role === 'hips' || role === 'spine' || role === 'chest' || role === 'neck') {
-          target.z = THREE.MathUtils.lerp(target.z, localCentroid.z, 0.72);
-          target.x = THREE.MathUtils.lerp(target.x, lm.torsoCenterX, 0.85);
-        } else if (role === 'head') {
+        if (role === 'head') {
           target.z = THREE.MathUtils.lerp(target.z, localCentroid.z, 0.7);
           target.x = THREE.MathUtils.lerp(target.x, lm.headCenterX, 0.85);
         } else {
-          target.lerp(localCentroid, 0.78);
+          target.z = THREE.MathUtils.lerp(target.z, localCentroid.z, 0.72);
+          target.x = THREE.MathUtils.lerp(target.x, lm.torsoCenterX, 0.85);
         }
       }
+    } else if (role === 'shoulder') {
+      // Garantizar que el hombro quede estrictamente dentro del torso superior/unión del hombro (nunca flotando)
+      const shFilter = (x: number, y: number) => {
+        const relX = (x - lm.torsoCenterX) * dir;
+        return (
+          relX >= lm.torsoHalfWidth * 0.2 &&
+          relX <= lm.torsoHalfWidth * 1.08 &&
+          y >= lm.chestY - lm.height * 0.02 &&
+          y <= lm.shoulderY + lm.height * 0.03
+        );
+      };
+      const shTarget = new THREE.Vector3(
+        lm.torsoCenterX + dir * lm.torsoHalfWidth * 0.62,
+        THREE.MathUtils.lerp(lm.chestY, lm.shoulderY, 0.72),
+        lm.torsoCenterZ
+      );
+      const localShoulder = findNearestVertexCentroid(samples, shTarget, 18, shFilter);
+      if (localShoulder) {
+        target.copy(localShoulder);
+        const relX = THREE.MathUtils.clamp(
+          (target.x - lm.torsoCenterX) * dir,
+          lm.torsoHalfWidth * 0.35,
+          lm.torsoHalfWidth * 0.92
+        );
+        target.x = lm.torsoCenterX + dir * relX;
+      } else {
+        target.copy(shTarget);
+      }
+      target.y = THREE.MathUtils.clamp(target.y, lm.chestY, lm.shoulderY + lm.height * 0.01);
+      target.z = THREE.MathUtils.clamp(
+        target.z,
+        lm.torsoCenterZ - lm.torsoHalfDepth * 0.7,
+        lm.torsoCenterZ + lm.torsoHalfDepth * 0.7
+      );
+    } else if (role === 'upperArm' || role === 'forearm' || role === 'hand') {
+      // Mantener el brazo estrictamente dentro de SUS propios vértices (nunca jalar mano en cintura al torso ni mano alzada a la cabeza)
+      const armSamples = armTargets[resolvedSide].armSamples;
+      if (armSamples.length >= 12) {
+        const localArm = findNearestVertexCentroid(armSamples, target, 12);
+        if (localArm && localArm.distanceTo(target) < lm.height * 0.09) {
+          target.lerp(localArm, 0.45);
+        }
+      }
+    } else if (role === 'thigh' || role === 'shin') {
+      const legOuter = resolvedSide === 'left' ? lm.leftLegOuterX : lm.rightLegOuterX;
+      const localFilter = (x: number, y: number) => {
+        const relX = (x - lm.torsoCenterX) * dir;
+        return (
+          Math.abs(y - target.y) < lm.height * 0.1 &&
+          relX >= -lm.height * 0.01 &&
+          (role === 'thigh' ? relX <= legOuter + lm.height * 0.015 : true)
+        );
+      };
+      const localCentroid = findNearestVertexCentroid(samples, target, 18, localFilter);
+      if (localCentroid) {
+        target.lerp(localCentroid, 0.72);
+      }
+      if (role === 'thigh') {
+        const maxXRel = legOuter * 0.92;
+        if ((target.x - lm.torsoCenterX) * dir > maxXRel) {
+          target.x = lm.torsoCenterX + dir * maxXRel;
+        }
+      }
+    } else if (role === 'foot' || role === 'toe') {
+      // Garantizar que pie y punta permanezcan estrictamente dentro de la suela real de su lado
+      const fb = footBounds[resolvedSide];
+      const soleMinOffset = Math.max(lm.height * 0.006, 0.004);
+      target.y = THREE.MathUtils.clamp(
+        target.y,
+        fb.minY + soleMinOffset,
+        fb.maxY - soleMinOffset * 0.5
+      );
+      if (fb.hasVertices) {
+        const padX = Math.max(fb.maxX - fb.minX, 0.01) * 0.08;
+        const padZ = Math.max(fb.maxZ - fb.minZ, 0.01) * 0.08;
+        target.x = THREE.MathUtils.clamp(target.x, fb.minX + padX, fb.maxX - padX);
+        target.z = THREE.MathUtils.clamp(target.z, fb.minZ + padZ, fb.maxZ - padZ);
+      }
     } else if (['eye', 'lip', 'nose', 'tongue', 'jaw'].includes(role)) {
-      // Garantizar que los huesos faciales estén siempre dentro de la cabeza
       const headSlice = sampleBandStats(
         samples,
         target.y - headH * 0.1,
@@ -1186,7 +1792,8 @@ export function computeAdjustedBoneWorldPositions(
       }
     }
 
-    clampInsideBox(target, box, 0.022);
+    const minYMargin = role === 'foot' || role === 'toe' || role === 'root' ? 0.005 : 0.02;
+    clampInsideBox(target, box, 0.016, minYMargin);
     result.set(bone.id, target);
   }
 
@@ -1223,15 +1830,17 @@ export function computeAdjustedBoneWorldPositions(
       .addScaledVector(fingerDir, reach)
       .add(new THREE.Vector3(0, 0, spreadFrac));
 
-    // Ajustar al centroide de los vértices más cercanos de la mano
-    const nearest = findNearestVertexCentroid(samples, target, 12, (x) =>
+    // Ajustar al centroide de los vértices más cercanos de la mano real (no del torso)
+    const armSamples = armTargets[resolvedSide].armSamples;
+    const fingerSource = armSamples.length >= 12 ? armSamples : samples;
+    const nearest = findNearestVertexCentroid(fingerSource, target, 12, (x) =>
       resolvedSide === 'left' ? x >= lm.torsoCenterX : x <= lm.torsoCenterX
     );
-    if (nearest) {
-      target.lerp(nearest, 0.85);
+    if (nearest && nearest.distanceTo(handPos) < lm.height * 0.16) {
+      target.lerp(nearest, 0.82);
     }
 
-    clampInsideBox(target, box, 0.018);
+    clampInsideBox(target, box, 0.014, 0.014);
     result.set(fb.id, target);
   }
 
@@ -1314,8 +1923,7 @@ export function computeDistanceSkinWeights(
     const isInLowerBody = p.y < lm.hipY + lm.height * 0.02;
     const isFarOutArm =
       Math.abs(vRelX) > lm.torsoHalfWidth * 1.12 &&
-      p.y >= lm.hipY - lm.height * 0.16 &&
-      p.y <= lm.neckY + lm.height * 0.04;
+      p.y >= lm.hipY - lm.height * 0.16;
 
     topIdx[0] = activeSegments[0].boneIndex;
     topIdx[1] = activeSegments[0].boneIndex;
