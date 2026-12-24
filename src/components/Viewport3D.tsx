@@ -23,7 +23,12 @@ import type {
   AnimationOwner,
   BoneMetaEntry,
   HipOffset3D,
+  MotionRecord,
 } from '../types/motion';
+import {
+  buildAnimationClipsFromMotions,
+  mergeExportAnimationClips,
+} from '../lib/glbAnimationExport';
 import type { RigPresetContext } from '../lib/motionPresets';
 import { classifyBoneRole } from '../lib/skeletonFit';
 import {
@@ -80,7 +85,14 @@ export interface Viewport3DHandle {
   fitSkeleton: () => SkeletonFitReport | null;
   saveManualRigAdjustment: () => SkeletonFitReport | null;
   discardManualRigAdjustment: () => void;
-  exportCorrectedGLB: (fileName: string) => Promise<string>;
+  exportCorrectedGLB: (
+    fileName: string,
+    savedMotions?: MotionRecord[]
+  ) => Promise<{
+    fileName: string;
+    exportedClipCount: number;
+    savedClipCount: number;
+  }>;
   setModelTilt: (tiltDeg: number) => void;
   setBoneIndependentTilt: (boneId: string, tiltDeg: number) => void;
   resetBoneIndependentTilt: (boneId: string) => void;
@@ -987,7 +999,7 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
         eng.syncJointHandles();
         eng.requestRender();
       },
-      exportCorrectedGLB: async (fileName: string) => {
+      exportCorrectedGLB: async (fileName: string, savedMotions?: MotionRecord[]) => {
         const eng = engineRef.current;
         if (!eng || !eng.modelRoot) {
           throw new Error('No hay ningún modelo cargado para exportar.');
@@ -1022,8 +1034,22 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
         });
 
         try {
-          const exportedName = await exportModelToGLB(eng.modelRoot, eng.clips, fileName);
-          return exportedName;
+          const savedClips = buildAnimationClipsFromMotions(
+            savedMotions ?? [],
+            eng.rig,
+            eng.autoRig?.hips ?? null
+          );
+          const clipsToExport = mergeExportAnimationClips(eng.clips, savedClips);
+          const exportedName = await exportModelToGLB(
+            eng.modelRoot,
+            clipsToExport,
+            fileName
+          );
+          return {
+            fileName: exportedName,
+            exportedClipCount: clipsToExport.length,
+            savedClipCount: savedClips.length,
+          };
         } finally {
           eng.modelPivot.rotation.x = prevPivotRotX;
           eng.modelPivot.updateMatrixWorld(true);

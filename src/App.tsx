@@ -927,8 +927,15 @@ export default function App() {
     setIsTimelinePlaying(false);
     setIsSequencePlaying(false);
     try {
-      const outName = await vp.exportCorrectedGLB(model.fileName);
-      showInfo(`GLB corregido descargado: ${outName}`);
+      const result = await vp.exportCorrectedGLB(model.fileName, userMotions);
+      if (result.savedClipCount > 0) {
+        const label = result.savedClipCount === 1 ? 'clip guardado' : 'clips guardados';
+        showInfo(
+          `GLB corregido descargado: ${result.fileName} (${result.savedClipCount} ${label})`
+        );
+      } else {
+        showInfo(`GLB corregido descargado: ${result.fileName}`);
+      }
     } catch (err) {
       setNotice({
         type: 'error',
@@ -940,7 +947,7 @@ export default function App() {
     } finally {
       setIsExportingGLB(false);
     }
-  }, [isExportingGLB, model.fileName, showInfo]);
+  }, [isExportingGLB, model.fileName, userMotions, showInfo]);
 
   // Clips GLB originales
   const handleAnimPlay = useCallback(
