@@ -88,6 +88,7 @@ export interface SkeletonFitReport {
   adjustedBones: number;
   reweightedMeshes: number;
   convertedMeshes: number;
+  autoCreated?: boolean;
 }
 
 export type BoneRole =

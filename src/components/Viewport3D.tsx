@@ -19,6 +19,13 @@ import type {
   LoadedModelSummary,
   SkeletonFitReport,
 } from '../types/rig';
+import type {
+  AnimationOwner,
+  BoneMetaEntry,
+  HipOffset3D,
+} from '../types/motion';
+import type { RigPresetContext } from '../lib/motionPresets';
+import { classifyBoneRole } from '../lib/skeletonFit';
 import {
   createContactShadowTexture,
   detectSoftwareWebGL,
@@ -42,6 +49,12 @@ import {
   type AutoAnimRuntime,
   type AutoRigMap,
 } from '../lib/autoAnimation';
+import { generateAutomaticSkeleton } from '../lib/autoRigGenerator';
+import {
+  applyIndependentBoneTiltDelta,
+  applyModelTilt,
+  clampTiltDegrees,
+} from '../lib/independentTilt';
 import { createSampleRiggedModel } from '../lib/sampleModel';
 
 export interface Viewport3DHandle {
@@ -68,12 +81,29 @@ export interface Viewport3DHandle {
   saveManualRigAdjustment: () => SkeletonFitReport | null;
   discardManualRigAdjustment: () => void;
   exportCorrectedGLB: (fileName: string) => Promise<string>;
+  setModelTilt: (tiltDeg: number) => void;
+  setBoneIndependentTilt: (boneId: string, tiltDeg: number) => void;
+  resetBoneIndependentTilt: (boneId: string) => void;
+  getBoneIndependentTilt: (boneId: string) => number;
+  applyEvaluatedPose: (
+    poses: Record<string, BonePoseRecord>,
+    hipOffset?: HipOffset3D,
+    resetUncontrolled?: boolean
+  ) => void;
+  captureCurrentFrameWithHip: () => {
+    poses: Record<string, BonePoseRecord>;
+    hipOffset: HipOffset3D;
+    boneMeta: Record<string, BoneMetaEntry>;
+  };
+  getRigPresetContext: () => RigPresetContext | null;
+  clearAutoRuntime: () => void;
 }
 
 interface Viewport3DProps {
   showSkeleton: boolean;
   selectedBoneId: string | null;
   isTimelinePlaying: boolean;
+  animationOwner?: AnimationOwner;
   autoAnimState: AutoAnimationState;
   onModelLoaded: (summary: LoadedModelSummary) => void;
   onModelError: (message: string) => void;
@@ -118,6 +148,7 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
       showSkeleton,
       selectedBoneId,
       isTimelinePlaying,
+      animationOwner = 'none',
       autoAnimState,
       onModelLoaded,
       onModelError,
@@ -164,6 +195,9 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
     const isTimelinePlayingRef = useRef(isTimelinePlaying);
     isTimelinePlayingRef.current = isTimelinePlaying;
 
+    const animationOwnerRef = useRef<AnimationOwner>(animationOwner);
+    animationOwnerRef.current = animationOwner;
+
     const autoAnimStateRef = useRef<AutoAnimationState>(autoAnimState);
     autoAnimStateRef.current = autoAnimState;
 
@@ -172,7 +206,9 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
       camera: THREE.PerspectiveCamera;
       renderer: THREE.WebGLRenderer;
       controls: OrbitControls;
+      modelPivot: THREE.Group;
       modelRoot: THREE.Object3D | null;
+      boneTiltsDeg: Map<string, number>;
       rig: DiscoveredRig | null;
       skeletonHelper: THREE.SkeletonHelper | null;
       jointHandlesGroup: THREE.Group;
@@ -239,10 +275,12 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
       }
 
       if (eng.modelRoot) {
-        eng.scene.remove(eng.modelRoot);
+        eng.modelPivot.remove(eng.modelRoot);
         disposeObject3D(eng.modelRoot);
         eng.modelRoot = null;
       }
+      eng.modelPivot.rotation.set(0, 0, 0);
+      eng.boneTiltsDeg.clear();
 
       // Activar sombras y ajustar mapas de entorno
       root.traverse((obj) => {
@@ -262,7 +300,7 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
       });
 
       const fitted = fitModelToStage(root);
-      eng.scene.add(root);
+      eng.modelPivot.add(root);
       eng.modelRoot = root;
 
       // Ajustar tamaño de sombra de contacto según la base del modelo
@@ -270,31 +308,39 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
       eng.shadowPlane.scale.set(baseSpan, baseSpan, 1);
 
       // Descubrir huesos y poses originales
-      const rig = discoverModelRig(root);
-      eng.rig = rig;
+      let rig = discoverModelRig(root);
       eng.lastFitReport = null;
       eng.hasUnsavedBoneMove = false;
       callbacksRef.current.onManualBonePositionChanged?.(false);
 
-      // Al cargar un GLB con esqueleto, ajustar automáticamente el esqueleto al modelo
+      // Si es un GLB real: si no trae esqueleto crear uno completo automáticamente;
+      // si ya trae esqueleto, ajustarlo al cuerpo. En ambos casos, girar juntos hacia +Z.
       let fitReport: SkeletonFitReport | null = null;
-      if (!isSample && rig.bones.length > 0) {
-        const fitResult = fitSkeletonToModel(
-          root,
-          rig.bones,
-          rig.boneToId,
-          rig.restPositions,
-          rig.restQuaternions,
-          rig.restEulers
-        );
-        fitReport = fitResult.report;
-        eng.lastFitReport = fitReport;
-
-        // Actualizar bandera de SkinnedMesh si se convirtieron mallas sueltas
-        if (fitResult.convertedMeshesCount > 0) {
+      if (!isSample) {
+        if (rig.bones.length === 0 && rig.meshCount > 0) {
+          const autoResult = generateAutomaticSkeleton(root);
+          rig = discoverModelRig(root);
           rig.hasSkinnedMesh = true;
+          fitReport = autoResult.report;
+        } else if (rig.bones.length > 0) {
+          const fitResult = fitSkeletonToModel(
+            root,
+            rig.bones,
+            rig.boneToId,
+            rig.restPositions,
+            rig.restQuaternions,
+            rig.restEulers
+          );
+          fitReport = fitResult.report;
+
+          // Actualizar bandera de SkinnedMesh si se convirtieron mallas sueltas
+          if (fitResult.convertedMeshesCount > 0) {
+            rig.hasSkinnedMesh = true;
+          }
         }
       }
+      eng.rig = rig;
+      eng.lastFitReport = fitReport;
 
       // Leer límites reales después de posible rotación/ajuste
       const finalGeom = collectModelGeometryData(root);
@@ -506,8 +552,10 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
         if (!bone || !restQ) return;
         bone.quaternion.copy(restQ);
         if (restP) bone.position.copy(restP);
+        eng.boneTiltsDeg.delete(boneId);
         bone.updateMatrixWorld(true);
         eng.updateBoneMarker();
+        eng.syncJointHandles();
         eng.requestRender();
       },
       resetAllBones: () => {
@@ -518,6 +566,7 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
         }
         eng.activeClipIndex = null;
         eng.animStatus = 'stopped';
+        eng.boneTiltsDeg.clear();
         eng.rig.bones.forEach((bone) => {
           const id = eng.rig!.boneToId.get(bone);
           if (!id) return;
@@ -528,6 +577,7 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
         });
         eng.modelRoot?.updateMatrixWorld(true);
         eng.updateBoneMarker();
+        eng.syncJointHandles();
         eng.emitAnimState(true);
         eng.requestRender();
       },
@@ -597,6 +647,119 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
         eng.modelRoot?.updateMatrixWorld(true);
         eng.updateBoneMarker();
         eng.requestRender();
+      },
+      applyEvaluatedPose: (poses, hipOffset, resetUncontrolled = true) => {
+        const eng = engineRef.current;
+        if (!eng || !eng.rig) return;
+        eng.rig.bones.forEach((bone) => {
+          const id = eng.rig!.boneToId.get(bone);
+          if (!id) return;
+          const pose = poses[id];
+          if (pose) {
+            _qOut.set(
+              pose.quaternion[0],
+              pose.quaternion[1],
+              pose.quaternion[2],
+              pose.quaternion[3]
+            );
+            if (_qOut.lengthSq() > 1e-8) {
+              _qOut.normalize();
+              bone.quaternion.copy(_qOut);
+            }
+          } else if (resetUncontrolled) {
+            const restQ = eng.rig!.restQuaternions.get(id);
+            if (restQ) bone.quaternion.copy(restQ);
+          }
+        });
+        if (eng.autoRig?.hips) {
+          const hipEntry = eng.autoRig.hips;
+          if (
+            hipOffset &&
+            (Math.abs(hipOffset.x) > 1e-5 ||
+              Math.abs(hipOffset.y) > 1e-5 ||
+              Math.abs(hipOffset.z) > 1e-5)
+          ) {
+            const v = new THREE.Vector3(hipOffset.x, hipOffset.y, hipOffset.z);
+            v.applyQuaternion(hipEntry.invParentRestWorldQuat);
+            v.divideScalar(Math.max(hipEntry.parentRestWorldScale, 1e-4));
+            hipEntry.bone.position.copy(hipEntry.restPos).add(v);
+          } else if (resetUncontrolled) {
+            hipEntry.bone.position.copy(hipEntry.restPos);
+          }
+        }
+        eng.modelRoot?.updateMatrixWorld(true);
+        eng.updateBoneMarker();
+        eng.syncJointHandles();
+        eng.requestRender();
+      },
+      captureCurrentFrameWithHip: () => {
+        const eng = engineRef.current;
+        const poses: Record<string, BonePoseRecord> = {};
+        const boneMeta: Record<string, BoneMetaEntry> = {};
+        let hipOffset: HipOffset3D = { x: 0, y: 0, z: 0 };
+        if (!eng || !eng.rig) return { poses, hipOffset, boneMeta };
+        eng.rig.bones.forEach((bone) => {
+          const id = eng.rig!.boneToId.get(bone);
+          const restQ = id ? eng.rig!.restQuaternions.get(id) : null;
+          if (!id || !restQ) return;
+          const deg = computeRelativeEulerDeg(bone, restQ);
+          _qOut.copy(bone.quaternion).normalize();
+          poses[id] = {
+            x: deg.x,
+            y: deg.y,
+            z: deg.z,
+            quaternion: [
+              Number(_qOut.x.toFixed(6)),
+              Number(_qOut.y.toFixed(6)),
+              Number(_qOut.z.toFixed(6)),
+              Number(_qOut.w.toFixed(6)),
+            ],
+          };
+          const cls = classifyBoneRole(bone.name);
+          boneMeta[id] = {
+            name: bone.name || id,
+            role: cls.role,
+            side: cls.side,
+          };
+        });
+        if (eng.autoRig?.hips) {
+          const hipEntry = eng.autoRig.hips;
+          const localDelta = hipEntry.bone.position.clone().sub(hipEntry.restPos);
+          const parentWorldQ = hipEntry.invParentRestWorldQuat.clone().invert();
+          localDelta.multiplyScalar(hipEntry.parentRestWorldScale);
+          localDelta.applyQuaternion(parentWorldQ);
+          hipOffset = {
+            x: Number(localDelta.x.toFixed(4)),
+            y: Number(localDelta.y.toFixed(4)),
+            z: Number(localDelta.z.toFixed(4)),
+          };
+        }
+        return { poses, hipOffset, boneMeta };
+      },
+      getRigPresetContext: () => {
+        const eng = engineRef.current;
+        if (!eng || !eng.rig) return null;
+        return {
+          bones: eng.rig.bones,
+          boneInfo: eng.rig.boneInfo,
+          boneToId: eng.rig.boneToId,
+          restPositions: eng.rig.restPositions,
+          restQuaternions: eng.rig.restQuaternions,
+          modelHeight: eng.autoRig?.modelHeight ?? 2.0,
+        };
+      },
+      clearAutoRuntime: () => {
+        const eng = engineRef.current;
+        if (!eng) return;
+        eng.autoRuntime.leanWeight = 0;
+        eng.autoRuntime.seatedWeight = 0;
+        eng.autoRuntime.walkWeight = 0;
+        eng.autoRuntime.hipWeight = 0;
+        eng.autoRuntime.leanPhase = 0;
+        eng.autoRuntime.seatedPhase = 0;
+        eng.autoRuntime.walkPhase = 0;
+        eng.autoRuntime.hipPhase = 0;
+        eng.autoWasActive = false;
       },
       playAnimation: (index) => {
         const eng = engineRef.current;
@@ -697,7 +860,7 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
       },
       fitSkeleton: () => {
         const eng = engineRef.current;
-        if (!eng || !eng.modelRoot || !eng.rig || eng.rig.bones.length === 0) return null;
+        if (!eng || !eng.modelRoot || !eng.rig) return null;
 
         // Detener cualquier animación antes de ajustar
         if (eng.mixer) {
@@ -705,30 +868,40 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
         }
         eng.activeClipIndex = null;
         eng.animStatus = 'stopped';
+        eng.boneTiltsDeg.clear();
 
-        // Restablecer rotaciones guardadas antes de re-evaluar vértices
-        eng.rig.bones.forEach((bone) => {
-          const id = eng.rig!.boneToId.get(bone);
-          const restQ = id ? eng.rig!.restQuaternions.get(id) : null;
-          if (restQ) bone.quaternion.copy(restQ);
-        });
-        eng.modelRoot.updateMatrixWorld(true);
+        // Si el modelo actual no tiene huesos, generarle uno automáticamente
+        let fitReport: SkeletonFitReport;
+        if (eng.rig.bones.length === 0) {
+          const autoResult = generateAutomaticSkeleton(eng.modelRoot);
+          eng.rig = discoverModelRig(eng.modelRoot);
+          eng.rig.hasSkinnedMesh = true;
+          fitReport = autoResult.report;
+        } else {
+          // Restablecer rotaciones guardadas antes de re-evaluar vértices
+          eng.rig.bones.forEach((bone) => {
+            const id = eng.rig!.boneToId.get(bone);
+            const restQ = id ? eng.rig!.restQuaternions.get(id) : null;
+            if (restQ) bone.quaternion.copy(restQ);
+          });
+          eng.modelRoot.updateMatrixWorld(true);
 
-        const fitResult = fitSkeletonToModel(
-          eng.modelRoot,
-          eng.rig.bones,
-          eng.rig.boneToId,
-          eng.rig.restPositions,
-          eng.rig.restQuaternions,
-          eng.rig.restEulers
-        );
-        eng.lastFitReport = fitResult.report;
+          const fitResult = fitSkeletonToModel(
+            eng.modelRoot,
+            eng.rig.bones,
+            eng.rig.boneToId,
+            eng.rig.restPositions,
+            eng.rig.restQuaternions,
+            eng.rig.restEulers
+          );
+          fitReport = fitResult.report;
+          if (fitResult.convertedMeshesCount > 0) {
+            eng.rig.hasSkinnedMesh = true;
+          }
+        }
+        eng.lastFitReport = fitReport;
         eng.hasUnsavedBoneMove = false;
         callbacksRef.current.onManualBonePositionChanged?.(false);
-
-        if (fitResult.convertedMeshesCount > 0) {
-          eng.rig.hasSkinnedMesh = true;
-        }
 
         // Re-ajustar sombra y cámara para el modelo alineado al frente (+Z)
         const geom = collectModelGeometryData(eng.modelRoot);
@@ -751,7 +924,7 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
         eng.emitAnimState(true);
         eng.requestRender();
 
-        return fitResult.report;
+        return fitReport;
       },
       saveManualRigAdjustment: () => {
         const eng = engineRef.current;
@@ -820,14 +993,16 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
           throw new Error('No hay ningún modelo cargado para exportar.');
         }
 
-        // Exportar desde la pose limpia de reposo (manteniendo frente, huesos ajustados y pesos)
+        // Exportar desde la pose limpia de reposo sin la inclinación temporal de vista previa
         const wasPlaying = eng.animStatus === 'playing';
         const prevClipIdx = eng.activeClipIndex;
+        const prevPivotRotX = eng.modelPivot.rotation.x;
         if (eng.mixer) {
           eng.mixer.stopAllAction();
         }
         eng.activeClipIndex = null;
         eng.animStatus = 'stopped';
+        eng.modelPivot.rotation.x = 0;
 
         eng.rig?.bones.forEach((bone) => {
           const id = eng.rig!.boneToId.get(bone);
@@ -837,7 +1012,7 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
           if (restP) bone.position.copy(restP);
           if (restQ) bone.quaternion.copy(restQ);
         });
-        eng.modelRoot.updateMatrixWorld(true);
+        eng.modelPivot.updateMatrixWorld(true);
 
         eng.modelRoot.traverse((obj) => {
           const sk = obj as THREE.SkinnedMesh;
@@ -850,6 +1025,8 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
           const exportedName = await exportModelToGLB(eng.modelRoot, eng.clips, fileName);
           return exportedName;
         } finally {
+          eng.modelPivot.rotation.x = prevPivotRotX;
+          eng.modelPivot.updateMatrixWorld(true);
           if (wasPlaying && prevClipIdx !== null && eng.actions[prevClipIdx]) {
             eng.actions[prevClipIdx].reset().play();
             eng.activeClipIndex = prevClipIdx;
@@ -860,6 +1037,65 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
           eng.emitAnimState(true);
           eng.requestRender();
         }
+      },
+      setModelTilt: (tiltDeg: number) => {
+        const eng = engineRef.current;
+        if (!eng) return;
+        applyModelTilt(eng.modelPivot, tiltDeg);
+        eng.updateBoneMarker();
+        eng.syncJointHandles();
+        eng.requestRender();
+      },
+      setBoneIndependentTilt: (boneId: string, tiltDeg: number) => {
+        const eng = engineRef.current;
+        if (!eng || !eng.rig) return;
+        const bone = eng.rig.idToBone.get(boneId);
+        if (!bone) return;
+
+        // Pausar clip GLB si estaba reproduciendo para apreciar el ajuste independiente
+        if (eng.animStatus === 'playing') {
+          eng.animStatus = 'paused';
+          if (eng.activeClipIndex !== null && eng.actions[eng.activeClipIndex]) {
+            eng.actions[eng.activeClipIndex].paused = true;
+          }
+          eng.emitAnimState(true);
+        }
+
+        const nextDeg = clampTiltDegrees(tiltDeg);
+        const prevDeg = eng.boneTiltsDeg.get(boneId) ?? 0;
+        const deltaDeg = nextDeg - prevDeg;
+        if (Math.abs(deltaDeg) > 1e-4) {
+          const boneSet = new Set(eng.rig.bones);
+          applyIndependentBoneTiltDelta(bone, eng.modelPivot, deltaDeg, boneSet);
+        }
+        if (nextDeg === 0) {
+          eng.boneTiltsDeg.delete(boneId);
+        } else {
+          eng.boneTiltsDeg.set(boneId, nextDeg);
+        }
+        eng.updateBoneMarker();
+        eng.syncJointHandles();
+        eng.requestRender();
+      },
+      resetBoneIndependentTilt: (boneId: string) => {
+        const eng = engineRef.current;
+        if (!eng || !eng.rig) return;
+        const bone = eng.rig.idToBone.get(boneId);
+        if (!bone) return;
+        const prevDeg = eng.boneTiltsDeg.get(boneId) ?? 0;
+        if (Math.abs(prevDeg) > 1e-4) {
+          const boneSet = new Set(eng.rig.bones);
+          applyIndependentBoneTiltDelta(bone, eng.modelPivot, -prevDeg, boneSet);
+        }
+        eng.boneTiltsDeg.delete(boneId);
+        eng.updateBoneMarker();
+        eng.syncJointHandles();
+        eng.requestRender();
+      },
+      getBoneIndependentTilt: (boneId: string) => {
+        const eng = engineRef.current;
+        if (!eng) return 0;
+        return eng.boneTiltsDeg.get(boneId) ?? 0;
       },
     }));
 
@@ -875,6 +1111,11 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
       const scene = new THREE.Scene();
       scene.background = new THREE.Color(0x0d1117);
       scene.fog = new THREE.FogExp2(0x0d1117, 0.052);
+
+      // Grupo pivote en el origen del piso para inclinar el modelo GLB completo sin alterar los huesos
+      const modelPivot = new THREE.Group();
+      modelPivot.name = '__ModelTiltPivot';
+      scene.add(modelPivot);
 
       const camera = new THREE.PerspectiveCamera(42, width / height, 0.05, 120);
       camera.position.set(1.9, 1.65, 3.7);
@@ -1230,7 +1471,17 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
             eng.autoRuntime.walkWeight > 0 ||
             eng.autoRuntime.hipWeight > 0;
 
-          if (eng.autoRig && anyAutoRunning && !isTimelinePlayingRef.current && eng.animStatus !== 'playing') {
+          const ownerAllowsAuto =
+            animationOwnerRef.current !== 'manual' &&
+            animationOwnerRef.current !== 'glb';
+
+          if (
+            eng.autoRig &&
+            anyAutoRunning &&
+            ownerAllowsAuto &&
+            !isTimelinePlayingRef.current &&
+            eng.animStatus !== 'playing'
+          ) {
             const frame = stepAutoAnimation(eng.autoRig, autoCfg, eng.autoRuntime, delta);
             applyAutoAnimFrame(eng.autoRig, frame);
             eng.modelRoot?.updateMatrixWorld(true);
@@ -1238,7 +1489,7 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
             if (frame.isAnimating || anyAutoRequested) {
               needsMore = true;
             }
-          } else if (eng.autoRig && eng.autoWasActive && !anyAutoRunning) {
+          } else if (eng.autoRig && eng.autoWasActive && !anyAutoRunning && ownerAllowsAuto) {
             eng.autoWasActive = false;
             const zeroFrame = stepAutoAnimation(eng.autoRig, autoCfg, eng.autoRuntime, delta);
             applyAutoAnimFrame(eng.autoRig, zeroFrame);
@@ -1500,7 +1751,9 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
         camera,
         renderer,
         controls,
+        modelPivot,
         modelRoot: null,
+        boneTiltsDeg: new Map(),
         rig: null,
         skeletonHelper: null,
         jointHandlesGroup,
@@ -1569,6 +1822,7 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
           handleContextRestored
         );
         if (engineRef.current?.modelRoot) {
+          engineRef.current.modelPivot.remove(engineRef.current.modelRoot);
           disposeObject3D(engineRef.current.modelRoot);
         }
         jointGeo.dispose();

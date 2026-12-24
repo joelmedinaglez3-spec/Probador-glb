@@ -3,7 +3,10 @@ import {
   Activity,
   Armchair,
   ArrowDownRight,
+  CircleDot,
   Footprints,
+  FolderPlus,
+  Pencil,
   Square,
 } from 'lucide-react';
 import type { AutoAnimationState, AutoRigBoneCounts } from '../types/rig';
@@ -15,6 +18,14 @@ interface AutoAnimationPanelProps {
   hasBones: boolean;
   onChange: (next: AutoAnimationState) => void;
   onStopAll: () => void;
+  isCapturing?: boolean;
+  capturedFrameCount?: number;
+  capturedDuration?: number;
+  hasCapturedMotion?: boolean;
+  onStartCapture?: () => void;
+  onStopCapture?: () => void;
+  onOpenCapturedInEditor?: () => void;
+  onSaveCapturedToLibrary?: () => void;
 }
 
 function clampDeg(value: number): number {
@@ -39,6 +50,14 @@ export const AutoAnimationPanel: React.FC<AutoAnimationPanelProps> = ({
   hasBones,
   onChange,
   onStopAll,
+  isCapturing = false,
+  capturedFrameCount = 0,
+  capturedDuration = 0,
+  hasCapturedMotion = false,
+  onStartCapture,
+  onStopCapture,
+  onOpenCapturedInEditor,
+  onSaveCapturedToLibrary,
 }) => {
   const anyActive =
     state.leanForward.active ||
@@ -155,6 +174,88 @@ export const AutoAnimationPanel: React.FC<AutoAnimationPanelProps> = ({
       <p className="text-[11px] text-[#8b949e] leading-snug">
         Puedes combinar <span className="text-[#c9d1d9]">Mover caderas</span> con cualquiera de las inclinaciones.
       </p>
+
+      {/* Capturar movimiento automático a keyframes reales */}
+      {onStartCapture && onStopCapture && (
+        <section
+          className={`rounded-lg border p-2.5 transition-colors ${
+            isCapturing
+              ? 'bg-[#2a1919] border-[#f85149]/55'
+              : 'bg-[#161d28] border-white/[0.08]'
+          }`}
+        >
+          <div className="flex items-center justify-between gap-2 mb-1.5">
+            <div className="flex items-center gap-1.5 min-w-0">
+              <CircleDot
+                className={`w-3.5 h-3.5 shrink-0 ${
+                  isCapturing ? 'text-[#f85149]' : 'text-[#e5a93b]'
+                }`}
+              />
+              <h3 className="text-xs font-semibold text-[#e6edf3] truncate">
+                Capturar movimiento
+              </h3>
+            </div>
+            {isCapturing ? (
+              <button
+                type="button"
+                onClick={onStopCapture}
+                className="shrink-0 inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-[11px] font-semibold bg-[#f85149] text-white hover:bg-[#ff6b63] transition-colors cursor-pointer whitespace-nowrap"
+              >
+                <Square className="w-2.5 h-2.5 fill-current" />
+                Detener captura
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={onStartCapture}
+                disabled={!anyActive}
+                title={
+                  anyActive
+                    ? 'Grabar animación automática activa como keyframes editables'
+                    : 'Inicia al menos una animación automática para capturarla'
+                }
+                className="shrink-0 inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-[11px] font-semibold bg-[#e5a93b]/15 border border-[#e5a93b]/45 text-[#fef3c7] hover:bg-[#e5a93b]/25 disabled:opacity-40 disabled:cursor-not-allowed transition-colors cursor-pointer whitespace-nowrap"
+              >
+                <CircleDot className="w-3 h-3" />
+                Capturar
+              </button>
+            )}
+          </div>
+          <p className="text-[11px] text-[#8b949e] leading-snug">
+            {isCapturing
+              ? `Grabando: ${capturedFrameCount} cuadros (${capturedDuration.toFixed(1)} s)`
+              : hasCapturedMotion
+              ? `Listo: ${capturedFrameCount} keyframes (${capturedDuration.toFixed(1)} s)`
+              : anyActive
+              ? 'Convierte la animación activa en keyframes editables.'
+              : 'Activa Caminar, Inclinarse o Caderas para capturar.'}
+          </p>
+          {!isCapturing && hasCapturedMotion && (
+            <div className="flex items-center gap-1.5 mt-2">
+              {onOpenCapturedInEditor && (
+                <button
+                  type="button"
+                  onClick={onOpenCapturedInEditor}
+                  className="flex-1 inline-flex items-center justify-center gap-1 py-1.5 px-2 rounded-md text-[11px] font-semibold bg-white/[0.06] border border-white/[0.12] text-[#e6edf3] hover:bg-white/[0.12] transition-colors cursor-pointer whitespace-nowrap"
+                >
+                  <Pencil className="w-3 h-3" />
+                  Abrir en editor
+                </button>
+              )}
+              {onSaveCapturedToLibrary && (
+                <button
+                  type="button"
+                  onClick={onSaveCapturedToLibrary}
+                  className="flex-1 inline-flex items-center justify-center gap-1 py-1.5 px-2 rounded-md text-[11px] font-semibold bg-[#e5a93b] text-[#0d1117] hover:bg-[#f0b94d] transition-colors cursor-pointer whitespace-nowrap"
+                >
+                  <FolderPlus className="w-3 h-3" />
+                  Guardar
+                </button>
+              )}
+            </div>
+          )}
+        </section>
+      )}
 
       {/* 1) Inclinarse hacia enfrente */}
       <section
