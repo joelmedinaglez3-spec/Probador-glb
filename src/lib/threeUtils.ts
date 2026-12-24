@@ -73,6 +73,62 @@ export function fitModelToStage(model: THREE.Object3D): {
 }
 
 /**
+ * Restaura como THREE.Bone reales los nodos que fueron exportados por Probador GLB
+ * con la marca userData.__probadorBone === true pero sin estar referenciados por un skin
+ * (por ejemplo, modelos con mallas rígidas acopladas a huesos como el Maniquí de prueba).
+ * Conserva exactamente jerarquía, nombre, posición, rotación y escala.
+ */
+export function restoreExportedBoneNodes(root: THREE.Object3D): number {
+  const toReplace: THREE.Object3D[] = [];
+  root.traverse((obj) => {
+    if (!(obj as THREE.Bone).isBone && obj.userData?.__probadorBone === true && obj.parent) {
+      toReplace.push(obj);
+    }
+  });
+
+  // Reemplazar de abajo hacia arriba (hijos antes que padres) o simplemente
+  // mantener las referencias exactas en parent.children sin alterar transformaciones.
+  for (const oldObj of toReplace) {
+    const parent = oldObj.parent;
+    if (!parent) continue;
+    const bone = new THREE.Bone();
+    bone.name = oldObj.name;
+    bone.position.copy(oldObj.position);
+    bone.quaternion.copy(oldObj.quaternion);
+    bone.scale.copy(oldObj.scale);
+    bone.up.copy(oldObj.up);
+    bone.visible = oldObj.visible;
+    bone.castShadow = oldObj.castShadow;
+    bone.receiveShadow = oldObj.receiveShadow;
+    bone.frustumCulled = oldObj.frustumCulled;
+    bone.renderOrder = oldObj.renderOrder;
+    bone.layers.mask = oldObj.layers.mask;
+    bone.userData = { ...oldObj.userData };
+    bone.matrixAutoUpdate = oldObj.matrixAutoUpdate;
+    bone.matrix.copy(oldObj.matrix);
+
+    const children = oldObj.children.slice();
+    for (const child of children) {
+      child.parent = bone;
+      bone.children.push(child);
+    }
+    oldObj.children.length = 0;
+
+    const idx = parent.children.indexOf(oldObj);
+    if (idx !== -1) {
+      parent.children[idx] = bone;
+      bone.parent = parent;
+    }
+    oldObj.parent = null;
+  }
+
+  if (toReplace.length > 0) {
+    root.updateMatrixWorld(true);
+  }
+  return toReplace.length;
+}
+
+/**
  * Recopila todos los huesos únicos de un modelo GLB (desde SkinnedMesh y jerarquía Bone)
  * y guarda su pose original para poder restablecerlos con exactitud.
  */

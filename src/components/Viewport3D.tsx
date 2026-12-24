@@ -38,6 +38,7 @@ import {
   disposeObject3D,
   exportModelToGLB,
   fitModelToStage,
+  restoreExportedBoneNodes,
   type DiscoveredRig,
 } from '../lib/threeUtils';
 import {
@@ -92,6 +93,7 @@ export interface Viewport3DHandle {
     fileName: string;
     exportedClipCount: number;
     savedClipCount: number;
+    exportedBoneCount: number;
   }>;
   setModelTilt: (tiltDeg: number) => void;
   setBoneIndependentTilt: (boneId: string, tiltDeg: number) => void;
@@ -319,6 +321,9 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
       const baseSpan = Math.max(fitted.size.x, fitted.size.z, 1.0) * 1.4;
       eng.shadowPlane.scale.set(baseSpan, baseSpan, 1);
 
+      // Restaurar nodos exportados por Probador GLB sin skin para no perder ningún hueso
+      restoreExportedBoneNodes(root);
+
       // Descubrir huesos y poses originales
       let rig = discoverModelRig(root);
       eng.lastFitReport = null;
@@ -329,12 +334,14 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
       // Si ya trae esqueleto, respetarlo exactamente tal como viene; el ajuste automático
       // solo corre cuando el usuario pulsa "Ajustar esqueleto al modelo".
       let fitReport: SkeletonFitReport | null = null;
+      let autoFitRan = false;
       if (!isSample) {
         if (rig.bones.length === 0 && rig.meshCount > 0) {
           const autoResult = generateAutomaticSkeleton(root);
           rig = discoverModelRig(root);
           rig.hasSkinnedMesh = true;
           fitReport = autoResult.report;
+          autoFitRan = true;
         }
       }
       eng.rig = rig;
@@ -400,6 +407,7 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
         hasSkinnedMesh: rig.hasSkinnedMesh,
         dimensions: finalGeom.dimensions,
         fitReport,
+        autoFitRan,
       });
     };
 
@@ -998,6 +1006,8 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
           position: bone.position.clone(),
           quaternion: bone.quaternion.clone(),
           scale: bone.scale.clone(),
+          hadMarker: Object.prototype.hasOwnProperty.call(bone.userData, '__probadorBone'),
+          prevMarker: bone.userData.__probadorBone,
         }));
 
         const wasPlaying = eng.animStatus === 'playing';
@@ -1014,6 +1024,7 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
           snap.bone.position.copy(snap.position);
           snap.bone.quaternion.copy(snap.quaternion);
           snap.bone.scale.copy(snap.scale);
+          snap.bone.userData.__probadorBone = true;
         }
         eng.modelPivot.updateMatrixWorld(true);
 
@@ -1040,6 +1051,7 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
             fileName: exportedName,
             exportedClipCount: clipsToExport.length,
             savedClipCount: savedClips.length,
+            exportedBoneCount: snapshotBones.length,
           };
         } finally {
           eng.modelPivot.rotation.x = prevPivotRotX;
@@ -1047,6 +1059,11 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
             snap.bone.position.copy(snap.position);
             snap.bone.quaternion.copy(snap.quaternion);
             snap.bone.scale.copy(snap.scale);
+            if (snap.hadMarker) {
+              snap.bone.userData.__probadorBone = snap.prevMarker;
+            } else {
+              delete snap.bone.userData.__probadorBone;
+            }
           }
           eng.modelPivot.updateMatrixWorld(true);
           if (wasPlaying && prevClipIdx !== null && eng.actions[prevClipIdx]) {

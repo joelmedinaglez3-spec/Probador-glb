@@ -125,6 +125,7 @@ export default function App() {
   const [boneTiltsDeg, setBoneTiltsDeg] = useState<Record<string, number>>({});
   const [hasUnsavedRigEdits, setHasUnsavedRigEdits] = useState(false);
   const [isExportingGLB, setIsExportingGLB] = useState(false);
+  const [lastExportedBoneCount, setLastExportedBoneCount] = useState<number | null>(null);
 
   const [desktopTab, setDesktopTab] = useState<DesktopTab>('bones');
   const [mobileTab, setMobileTab] = useState<MobileTab>('bones');
@@ -928,13 +929,16 @@ export default function App() {
     setIsSequencePlaying(false);
     try {
       const result = await vp.exportCorrectedGLB(model.fileName, userMotions);
+      setLastExportedBoneCount(result.exportedBoneCount);
       if (result.savedClipCount > 0) {
         const label = result.savedClipCount === 1 ? 'clip guardado' : 'clips guardados';
         showInfo(
-          `GLB corregido descargado: ${result.fileName} (${result.savedClipCount} ${label})`
+          `GLB corregido descargado: ${result.fileName} (${result.exportedBoneCount} huesos, ${result.savedClipCount} ${label})`
         );
       } else {
-        showInfo(`GLB corregido descargado: ${result.fileName}`);
+        showInfo(
+          `GLB corregido descargado: ${result.fileName} (${result.exportedBoneCount} huesos)`
+        );
       }
     } catch (err) {
       setNotice({
@@ -2232,6 +2236,43 @@ export default function App() {
           </button>
         </div>
       </header>
+
+      {/* Línea de estado visible: huesos cargados, exportados y ajuste automático al cargar */}
+      <div
+        role="status"
+        aria-live="polite"
+        data-testid="bone-sync-status"
+        className="shrink-0 px-4 py-1 flex flex-wrap items-center gap-x-2.5 gap-y-0.5 bg-[#0f141c] border-b border-white/[0.07] text-[11px] text-[#9fb0c4] font-mono-tabular z-20"
+      >
+        <span>
+          Huesos cargados:{' '}
+          <strong className="text-[#e6edf3] font-semibold">{model.bones.length}</strong>
+        </span>
+        <span aria-hidden="true" className="text-[#4b5563]">
+          ·
+        </span>
+        <span>
+          Huesos exportados:{' '}
+          <strong className="text-[#e6edf3] font-semibold">
+            {lastExportedBoneCount !== null ? lastExportedBoneCount : '—'}
+          </strong>
+        </span>
+        <span aria-hidden="true" className="text-[#4b5563]">
+          ·
+        </span>
+        <span>
+          Ajuste automático al cargar:{' '}
+          <strong
+            className={
+              model.autoFitRan
+                ? 'text-[#e5a93b] font-semibold'
+                : 'text-[#86efac] font-semibold'
+            }
+          >
+            {model.autoFitRan ? 'Sí' : 'No'}
+          </strong>
+        </span>
+      </div>
 
       {/* Confirmación de importación en línea (nunca sobrescribe sin autorización) */}
       {pendingImport && (

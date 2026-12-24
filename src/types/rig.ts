@@ -73,6 +73,7 @@ export interface LoadedModelSummary {
   hasSkinnedMesh: boolean;
   dimensions?: ModelDimensions;
   fitReport?: SkeletonFitReport | null;
+  autoFitRan?: boolean;
 }
 
 export interface ModelDimensions {
