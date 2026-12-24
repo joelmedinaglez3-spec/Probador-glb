@@ -38,6 +38,7 @@ import {
   disposeObject3D,
   exportModelToGLB,
   fitModelToStage,
+  hasProbadorExportedMarker,
   restoreExportedBoneNodes,
   type DiscoveredRig,
 } from '../lib/threeUtils';
@@ -313,16 +314,24 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
         }
       });
 
-      const fitted = fitModelToStage(root);
+      // Restaurar nodos exportados por Probador GLB sin skin para no perder ningún hueso
+      restoreExportedBoneNodes(root);
+
+      // Si el archivo fue exportado por Probador GLB, conservar EXACTAMENTE su escala,
+      // medidas y posición sin reescalarlo ni re-centrarlo.
+      const isProbadorExport = !isSample && hasProbadorExportedMarker(root);
+      const fitted = isProbadorExport
+        ? (() => {
+            const g = collectModelGeometryData(root);
+            return { size: g.size, center: g.center, scaleFactor: 1 };
+          })()
+        : fitModelToStage(root);
       eng.modelPivot.add(root);
       eng.modelRoot = root;
 
       // Ajustar tamaño de sombra de contacto según la base del modelo
       const baseSpan = Math.max(fitted.size.x, fitted.size.z, 1.0) * 1.4;
       eng.shadowPlane.scale.set(baseSpan, baseSpan, 1);
-
-      // Restaurar nodos exportados por Probador GLB sin skin para no perder ningún hueso
-      restoreExportedBoneNodes(root);
 
       // Descubrir huesos y poses originales
       let rig = discoverModelRig(root);
@@ -1010,6 +1019,12 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
           prevMarker: bone.userData.__probadorBone,
         }));
 
+        const hadExportedMarker = Object.prototype.hasOwnProperty.call(
+          eng.modelRoot.userData,
+          '__probadorExported'
+        );
+        const prevExportedMarker = eng.modelRoot.userData.__probadorExported;
+
         const wasPlaying = eng.animStatus === 'playing';
         const prevClipIdx = eng.activeClipIndex;
         const prevPivotRotX = eng.modelPivot.rotation.x;
@@ -1020,6 +1035,7 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
         eng.animStatus = 'stopped';
         eng.modelPivot.rotation.x = 0;
 
+        eng.modelRoot.userData.__probadorExported = true;
         for (const snap of snapshotBones) {
           snap.bone.position.copy(snap.position);
           snap.bone.quaternion.copy(snap.quaternion);
@@ -1055,6 +1071,11 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
           };
         } finally {
           eng.modelPivot.rotation.x = prevPivotRotX;
+          if (hadExportedMarker) {
+            eng.modelRoot.userData.__probadorExported = prevExportedMarker;
+          } else {
+            delete eng.modelRoot.userData.__probadorExported;
+          }
           for (const snap of snapshotBones) {
             snap.bone.position.copy(snap.position);
             snap.bone.quaternion.copy(snap.quaternion);

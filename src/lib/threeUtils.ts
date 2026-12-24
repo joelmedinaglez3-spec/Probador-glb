@@ -73,6 +73,21 @@ export function fitModelToStage(model: THREE.Object3D): {
 }
 
 /**
+ * Detecta si un archivo GLB fue exportado por Probador GLB (marca extras.__probadorExported).
+ * Si es así, al volver a cargarlo NO debe reescalarse ni desplazarse con fitModelToStage,
+ * conservando exactamente su escala, medidas y posición de huesos.
+ */
+export function hasProbadorExportedMarker(root: THREE.Object3D): boolean {
+  let found = false;
+  root.traverse((obj) => {
+    if (!found && obj.userData?.__probadorExported === true) {
+      found = true;
+    }
+  });
+  return found;
+}
+
+/**
  * Restaura como THREE.Bone reales los nodos que fueron exportados por Probador GLB
  * con la marca userData.__probadorBone === true pero sin estar referenciados por un skin
  * (por ejemplo, modelos con mallas rígidas acopladas a huesos como el Maniquí de prueba).
