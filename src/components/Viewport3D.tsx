@@ -325,8 +325,9 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
       eng.hasUnsavedBoneMove = false;
       callbacksRef.current.onManualBonePositionChanged?.(false);
 
-      // Si es un GLB real: si no trae esqueleto crear uno completo automáticamente;
-      // si ya trae esqueleto, ajustarlo al cuerpo. En ambos casos, girar juntos hacia +Z.
+      // Si es un GLB real sin esqueleto, crear uno completo automáticamente.
+      // Si ya trae esqueleto, respetarlo exactamente tal como viene; el ajuste automático
+      // solo corre cuando el usuario pulsa "Ajustar esqueleto al modelo".
       let fitReport: SkeletonFitReport | null = null;
       if (!isSample) {
         if (rig.bones.length === 0 && rig.meshCount > 0) {
@@ -334,21 +335,6 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
           rig = discoverModelRig(root);
           rig.hasSkinnedMesh = true;
           fitReport = autoResult.report;
-        } else if (rig.bones.length > 0) {
-          const fitResult = fitSkeletonToModel(
-            root,
-            rig.bones,
-            rig.boneToId,
-            rig.restPositions,
-            rig.restQuaternions,
-            rig.restEulers
-          );
-          fitReport = fitResult.report;
-
-          // Actualizar bandera de SkinnedMesh si se convirtieron mallas sueltas
-          if (fitResult.convertedMeshesCount > 0) {
-            rig.hasSkinnedMesh = true;
-          }
         }
       }
       eng.rig = rig;
@@ -1005,7 +991,15 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
           throw new Error('No hay ningún modelo cargado para exportar.');
         }
 
-        // Exportar desde la pose limpia de reposo sin la inclinación temporal de vista previa
+        // Guardar la posición, rotación y escala EXACTA de cada hueso tal como está en pantalla
+        // antes de detener el mixer (stopAllAction puede restaurar el estado previo en Three.js).
+        const snapshotBones = (eng.rig?.bones ?? []).map((bone) => ({
+          bone,
+          position: bone.position.clone(),
+          quaternion: bone.quaternion.clone(),
+          scale: bone.scale.clone(),
+        }));
+
         const wasPlaying = eng.animStatus === 'playing';
         const prevClipIdx = eng.activeClipIndex;
         const prevPivotRotX = eng.modelPivot.rotation.x;
@@ -1016,14 +1010,11 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
         eng.animStatus = 'stopped';
         eng.modelPivot.rotation.x = 0;
 
-        eng.rig?.bones.forEach((bone) => {
-          const id = eng.rig!.boneToId.get(bone);
-          if (!id) return;
-          const restP = eng.rig!.restPositions.get(id);
-          const restQ = eng.rig!.restQuaternions.get(id);
-          if (restP) bone.position.copy(restP);
-          if (restQ) bone.quaternion.copy(restQ);
-        });
+        for (const snap of snapshotBones) {
+          snap.bone.position.copy(snap.position);
+          snap.bone.quaternion.copy(snap.quaternion);
+          snap.bone.scale.copy(snap.scale);
+        }
         eng.modelPivot.updateMatrixWorld(true);
 
         eng.modelRoot.traverse((obj) => {
@@ -1052,6 +1043,11 @@ export const Viewport3D = forwardRef<Viewport3DHandle, Viewport3DProps>(
           };
         } finally {
           eng.modelPivot.rotation.x = prevPivotRotX;
+          for (const snap of snapshotBones) {
+            snap.bone.position.copy(snap.position);
+            snap.bone.quaternion.copy(snap.quaternion);
+            snap.bone.scale.copy(snap.scale);
+          }
           eng.modelPivot.updateMatrixWorld(true);
           if (wasPlaying && prevClipIdx !== null && eng.actions[prevClipIdx]) {
             eng.actions[prevClipIdx].reset().play();
